@@ -656,6 +656,12 @@ impl Sandbox {
         for k in ["TMPDIR", "TMP", "TEMP"] {
             extra.push((k.into(), temp_str.clone()));
         }
+        // PRIVATE CACHES PER RUN (the owner, 2026-11-25): with the writes confined, the package managers' caches live
+        // in this run's private temp directory, never in the user's shared ones, which a run could poison for every
+        // other project (and cannot write anyway). The policy's own `set` still wins (it is applied after these).
+        if self.policy.fs.mode != FsMode::Off {
+            extra.extend(private_caches(&temp.path));
+        }
         if let Some(p) = proxy {
             extra.extend(p.client_env());
         }
@@ -984,6 +990,21 @@ fn kill(child: &mut Child, own_group: bool) {
     let _ = child.kill();
 }
 
+/// The cache variables a confined run gets, each a folder of `temp` (the run's private temp directory), for
+/// `Sandbox::environment`: npm, Yarn, pnpm, pip, Cargo and Go. Each tool makes its folder when it first needs it.
+fn private_caches(temp: &Path) -> Vec<(String, String)> {
+    let at = |name: &str| temp.join("cache").join(name).to_string_lossy().into_owned();
+    vec![
+        ("npm_config_cache".into(), at("npm")),
+        ("YARN_CACHE_FOLDER".into(), at("yarn")),
+        ("npm_config_store_dir".into(), at("pnpm-store")),
+        ("PIP_CACHE_DIR".into(), at("pip")),
+        ("CARGO_HOME".into(), at("cargo")),
+        ("GOCACHE".into(), at("go-build")),
+        ("GOMODCACHE".into(), at("go-mod")),
+    ]
+}
+
 /// A private temp directory, removed when dropped.
 struct TempDir {
     path: PathBuf,
@@ -1039,6 +1060,22 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every cache a confined run gets is a folder of its own private temp directory (the owner, 2026-11-25: never the
+    /// user's shared caches).
+    #[test]
+    fn a_confined_runs_caches_are_its_own() {
+        let temp = Path::new("/tmp/insbx-run-1");
+        let caches = private_caches(temp);
+        for name in ["npm_config_cache", "YARN_CACHE_FOLDER", "npm_config_store_dir", "PIP_CACHE_DIR", "CARGO_HOME", "GOCACHE", "GOMODCACHE"] {
+            let (_, value) = caches.iter().find(|(k, _)| k == name).unwrap_or_else(|| panic!("{name} is set"));
+            assert!(Path::new(value).starts_with(temp.join("cache")), "{name} = {value}");
+        }
+        let mut values: Vec<&String> = caches.iter().map(|(_, v)| v).collect();
+        values.sort();
+        values.dedup();
+        assert_eq!(values.len(), caches.len(), "each cache its own folder");
+    }
 
     fn spec() -> EnterSpec {
         EnterSpec {
