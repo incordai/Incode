@@ -1428,6 +1428,7 @@ mod tests {
             msys_sid: "S-1-5-21-1-1010".into(),
             proxy_ports: offline::DEFAULT_PROXY_PORTS,
             record: PathBuf::from(r"C:\ProgramData\insbx\offline.conf"),
+            pool: Vec::new(),
         });
         assert!(!net_status(NetMode::Deny, &ready).is_gap());
         assert!(!net_status(NetMode::Proxy, &ready).is_gap());

@@ -356,11 +356,21 @@ fn probe() -> Result<Ready, String> {
     if filter_missing(MAIN_FILTER) {
         return Err("its firewall filters are gone; set it up again".to_string());
     }
+    // The run pool: every account the record names must still be the one setup made.
+    for p in &record.pool {
+        if account_sid(&p.account).as_deref() != Some(p.sid.as_str()) {
+            return Err(format!(
+                "the run account {} is missing or not the one the setup made; set it up again",
+                p.account
+            ));
+        }
+    }
     Ok(Ready {
         sid: record.sid,
         msys_sid: record.msys.sid,
         proxy_ports: record.proxy_ports,
         record: path,
+        pool: record.pool.into_iter().map(|p| (p.account, p.sid)).collect(),
     })
 }
 
@@ -460,6 +470,22 @@ fn install(args: &SetupArgs) -> Result<Vec<String>, String> {
     let (account, sealed) = install_account(ACCOUNT, ACCOUNT_COMMENT, &mut report)?;
     let (msys_account, msys_sealed) =
         install_account(MSYS_ACCOUNT, MSYS_ACCOUNT_COMMENT, &mut report)?;
+    // 1b. The run pool (`offline::PoolAccount`): one account per concurrent confined run with the network allowed,
+    // each started with its own normal token, so Windows TLS works in it. Not named by the filters below. Accounts
+    // beyond a smaller `--pool` than before are removed.
+    let wanted = args.pool.unwrap_or(offline::DEFAULT_POOL);
+    let mut pool = Vec::new();
+    for n in 1..=wanted {
+        let name = format!("{}{n}", offline::POOL_PREFIX);
+        let (sid, password) = install_account(&name, offline::POOL_COMMENT, &mut report)?;
+        pool.push(offline::PoolAccount { account: name, sid, password });
+    }
+    for old in previous.iter().flat_map(|p| p.pool.iter()) {
+        if !pool.iter().any(|p| p.account == old.account) {
+            remove_account(&old.account)?;
+            report.push(format!("removed {} (the pool is now {wanted})", old.account));
+        }
+    }
 
     // 2. Folders they may read (toolchains): the earlier ones kept.
     let profile = std::env::var("USERPROFILE").ok();
@@ -515,7 +541,10 @@ fn install(args: &SetupArgs) -> Result<Vec<String>, String> {
         }
         refuse_broad(&dir.to_string_lossy(), profile.as_deref())
             .map_err(|e| format!("--read {e}"))?;
-        for (name, sid) in [(ACCOUNT, &account), (MSYS_ACCOUNT, &msys_account)] {
+        let readers = [(ACCOUNT, account.as_str()), (MSYS_ACCOUNT, msys_account.as_str())]
+            .into_iter()
+            .chain(pool.iter().map(|p| (p.account.as_str(), p.sid.as_str())));
+        for (name, sid) in readers {
             acl::grant_read(&dir, sid)?;
             report.push(format!("{name} may read {}", dir.display()));
         }
@@ -553,6 +582,7 @@ fn install(args: &SetupArgs) -> Result<Vec<String>, String> {
             sid: msys_account,
             password: msys_sealed,
         },
+        pool,
     };
     write_record(&record)?;
     report.push(format!(
@@ -895,6 +925,30 @@ fn write_record(record: &Record) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// Delete the local account `name` and its sign-in screen entry. Called by [`install`] for a pool account beyond a
+/// smaller `--pool`, and by [`remove`] for every account.
+fn remove_account(name: &str) -> Result<(), String> {
+    // SAFETY: a NUL-terminated name.
+    match unsafe { NetUserDel(std::ptr::null(), wide(name).as_ptr()) } {
+        0 | NERR_USER_NOT_FOUND => {}
+        e => return Err(format!("deleting {name} failed with error {e}")),
+    }
+    hide_from_sign_in(name, false).map_err(|e| format!("{name}'s sign-in screen entry: {e}"))
+}
+
+/// Every account insbx may have made: the offline and msys accounts, and each run-pool account that exists, whether or
+/// not a record still names it (a pool account a lost record forgot is still removed).
+fn insbx_accounts() -> Vec<String> {
+    let mut names = vec![ACCOUNT.to_string(), MSYS_ACCOUNT.to_string()];
+    for n in 1..=offline::MAX_POOL {
+        let name = format!("{}{n}", offline::POOL_PREFIX);
+        if account_sid(&name).is_some() {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn remove() -> Result<Vec<String>, String> {
     let mut report = Vec::new();
     let mut failed = Vec::new();
@@ -902,7 +956,8 @@ fn remove() -> Result<Vec<String>, String> {
     let record = text.as_deref().and_then(|t| Record::parse(t).ok());
     // The read folders of a version-1 record (the offline account's alone).
     let legacy = text.as_deref().and_then(Record::legacy_reads);
-    for name in [ACCOUNT, MSYS_ACCOUNT] {
+    let accounts = insbx_accounts();
+    for name in accounts.iter().map(String::as_str) {
         let Some(account) = account_sid(name) else {
             continue;
         };
@@ -922,15 +977,10 @@ fn remove() -> Result<Vec<String>, String> {
         Ok(()) => report.push("Windows Filtering Platform filters removed".to_string()),
         Err(e) => failed.push(format!("filters: {e}")),
     }
-    for name in [ACCOUNT, MSYS_ACCOUNT] {
-        // SAFETY: a NUL-terminated name.
-        match unsafe { NetUserDel(std::ptr::null(), wide(name).as_ptr()) } {
-            0 => report.push(format!("account {name} deleted")),
-            NERR_USER_NOT_FOUND => report.push(format!("account {name}: not there")),
-            e => failed.push(format!("deleting {name} failed with error {e}")),
-        }
-        if let Err(e) = hide_from_sign_in(name, false) {
-            failed.push(format!("{name}'s sign-in screen entry: {e}"));
+    for name in &accounts {
+        match remove_account(name) {
+            Ok(()) => report.push(format!("account {name} deleted (or not there)")),
+            Err(e) => failed.push(e),
         }
     }
     let dir = state_dir();

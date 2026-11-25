@@ -145,6 +145,33 @@ pub struct MsysAccount {
     pub password: Vec<u8>,
 }
 
+/// The name prefix of the pool's run accounts: `insbx-run-1`, `insbx-run-2`, …
+pub const POOL_PREFIX: &str = "insbx-run-";
+
+/// How many run accounts `insbx setup-windows` makes when `--pool` is not given.
+pub const DEFAULT_POOL: u32 = 4;
+
+/// A pool account's description, shown in Computer Management.
+pub const POOL_COMMENT: &str =
+    "insbx: runs one sandboxed command at a time, writing only where the run grants it (made by insbx setup-windows)";
+
+/// One account of the run pool (the owner, 2026-11-25). A run whose writes are confined and whose network is allowed
+/// runs as a free pool account with that account's own, NORMAL token, written only where the run grants that account
+/// (its writable roots and private temp), instead of under a write-restricted token: Windows TLS (schannel's
+/// `AcquireCredentialsHandle`) refuses every write-restricted token, whatever its restricting SIDs (measured: even
+/// with every group of the user as restricting SIDs), and accepts a normal token of another account (measured as
+/// [`ACCOUNT`], TLS to a local server). Each run takes one account to itself (a lock under the state dir), so no two
+/// runs share a grant and one cannot write the other's roots. Not cut off by the firewall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolAccount {
+    /// The account name ([`POOL_PREFIX`] and its number).
+    pub account: String,
+    /// The account's SID, to check it is still the same account.
+    pub sid: String,
+    /// The password, DPAPI-protected like [`Record::password`].
+    pub password: Vec<u8>,
+}
+
 /// What `insbx setup-windows` wrote down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -163,6 +190,8 @@ pub struct Record {
     pub password: Vec<u8>,
     /// The second account, for `msys` runs.
     pub msys: MsysAccount,
+    /// The run pool ([`PoolAccount`]); empty until `insbx setup-windows --pool` made it.
+    pub pool: Vec<PoolAccount>,
 }
 
 impl Record {
@@ -184,6 +213,9 @@ impl Record {
         text.push_str(&format!("msys-account {}\n", self.msys.account));
         text.push_str(&format!("msys-sid {}\n", self.msys.sid));
         text.push_str(&format!("msys-password {}\n", hex(&self.msys.password)));
+        for p in &self.pool {
+            text.push_str(&format!("pool {} {} {}\n", p.account, p.sid, hex(&p.password)));
+        }
         text
     }
 
@@ -208,11 +240,27 @@ impl Record {
             (None, None, None, None, None);
         let (mut msys_account, mut msys_sid, mut msys_password) = (None, None, None);
         let mut reads = Vec::new();
+        let mut pool = Vec::new();
         for line in lines {
             let Some((key, value)) = line.split_once(' ') else {
                 continue;
             };
             match key {
+                "pool" => {
+                    let mut parts = value.split(' ');
+                    let (Some(account), Some(sid), Some(sealed), None) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                    else {
+                        return Err(format!("the record's pool line is malformed: {value}"));
+                    };
+                    if !account.starts_with(POOL_PREFIX) || !is_sid(sid) {
+                        return Err(format!("the record's pool line names no pool account: {value}"));
+                    }
+                    let password = unhex(sealed)
+                        .filter(|p| !p.is_empty())
+                        .ok_or("a pool account's password is not hex")?;
+                    pool.push(PoolAccount { account: account.to_string(), sid: sid.to_string(), password });
+                }
                 "account" => account = Some(value.to_string()),
                 "sid" => sid = Some(value.to_string()),
                 "owner" => owner = Some(value.to_string()),
@@ -256,6 +304,7 @@ impl Record {
                     .filter(|p| !p.is_empty())
                     .ok_or("the record has no msys account password")?,
             },
+            pool,
         })
     }
 
@@ -591,7 +640,12 @@ pub struct SetupArgs {
     pub reads: Vec<PathBuf>,
     /// `--proxy-ports <LO-HI>`.
     pub proxy_ports: Option<(u16, u16)>,
+    /// `--pool <N>`: how many run accounts ([`PoolAccount`]) to keep; [`DEFAULT_POOL`] when not given.
+    pub pool: Option<u32>,
 }
+
+/// The most run accounts `--pool` makes: one per concurrent run, as many as the proxy has ports.
+pub const MAX_POOL: u32 = 16;
 
 /// Parse `insbx setup-windows`'s arguments.
 ///
@@ -617,16 +671,26 @@ pub fn parse_setup_args(args: &[String]) -> Result<SetupArgs, String> {
                 out.proxy_ports = Some(parse_port_range(&value(i)?)?);
                 i += 1;
             }
+            "--pool" => {
+                let text = value(i)?;
+                let n = text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=MAX_POOL).contains(n))
+                    .ok_or_else(|| format!("--pool {text}: a number from 1 to {MAX_POOL}"))?;
+                out.pool = Some(n);
+                i += 1;
+            }
             other => {
                 return Err(format!(
                     "insbx setup-windows: unknown option `{other}` (--remove, --read <DIR>, \
-                     --proxy-ports <LO-HI>)"
+                     --proxy-ports <LO-HI>, --pool <N>)"
                 ))
             }
         }
         i += 1;
     }
-    if out.remove && (!out.reads.is_empty() || out.proxy_ports.is_some()) {
+    if out.remove && (!out.reads.is_empty() || out.proxy_ports.is_some() || out.pool.is_some()) {
         return Err("insbx setup-windows --remove takes no other option".to_string());
     }
     Ok(out)
@@ -645,6 +709,9 @@ pub struct Ready {
     pub proxy_ports: (u16, u16),
     /// Where the record is, for the helper to read the password from.
     pub record: PathBuf,
+    /// The run pool's accounts, `(name, SID)`, each checked to exist with its recorded SID ([`PoolAccount`]); empty
+    /// when the setup made no pool.
+    pub pool: Vec<(String, String)>,
 }
 
 /// How to get layer 2, for messages.
@@ -727,6 +794,32 @@ mod tests {
                 sid: "S-1-5-21-1-2-3-1010".into(),
                 password: vec![0xde, 0xad, 0xbe, 0xef],
             },
+            pool: Vec::new(),
+        }
+    }
+
+    /// The run pool round-trips in the record; a record with no pool lines (one made before the pool) reads with an
+    /// empty pool, and a malformed pool line is refused with why (the owner, 2026-11-25).
+    #[test]
+    fn the_run_pool_round_trips_and_a_bad_pool_line_is_refused() {
+        let mut r = record();
+        r.pool = vec![
+            PoolAccount { account: format!("{POOL_PREFIX}1"), sid: "S-1-5-21-1-2-3-1011".into(), password: vec![1, 2] },
+            PoolAccount { account: format!("{POOL_PREFIX}2"), sid: "S-1-5-21-1-2-3-1012".into(), password: vec![3, 4] },
+        ];
+        let text = r.to_text();
+        assert!(text.contains("\npool insbx-run-1 S-1-5-21-1-2-3-1011 0102\n"), "{text}");
+        assert_eq!(Record::parse(&text), Ok(r.clone()));
+        assert_eq!(Record::parse(&record().to_text()).map(|b| b.pool), Ok(Vec::new()));
+        for bad in [
+            "pool insbx-run-1 S-1-5-21-1-2-3-1011",
+            "pool insbx-run-1 nobody 0102",
+            "pool someone-else S-1-5-21-1-2-3-1011 0102",
+            "pool insbx-run-1 S-1-5-21-1-2-3-1011 xyz",
+            "pool insbx-run-1 S-1-5-21-1-2-3-1011 0102 extra",
+        ] {
+            let text = format!("{}{bad}\n", record().to_text());
+            assert!(Record::parse(&text).is_err(), "{bad}");
         }
     }
 
@@ -980,8 +1073,17 @@ mod tests {
                 remove: false,
                 reads: vec![PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b c")],
                 proxy_ports: Some((5000, 5003)),
+                pool: None,
             })
         );
+        // --pool: a number from 1 to MAX_POOL, never with --remove.
+        assert_eq!(s(&["--pool", "4"]).map(|a| a.pool), Ok(Some(4)));
+        assert_eq!(s(&["--pool", "16"]).map(|a| a.pool), Ok(Some(MAX_POOL)));
+        for bad in ["0", "17", "x", "-1"] {
+            assert!(s(&["--pool", bad]).is_err(), "--pool {bad}");
+        }
+        assert!(s(&["--pool"]).is_err());
+        assert!(s(&["--remove", "--pool", "2"]).is_err());
         assert_eq!(s(&["--remove"]).map(|a| a.remove), Ok(true));
         assert!(s(&["--remove", "--read", "x"]).is_err());
         assert!(s(&["--read"]).is_err());
@@ -996,6 +1098,7 @@ mod tests {
             msys_sid: "S-1-5-21-1-1010".into(),
             proxy_ports: (5000, 5003),
             record: PathBuf::from(r"C:\ProgramData\insbx\offline.conf"),
+            pool: Vec::new(),
         });
         assert_eq!(net_status(NetMode::Allow, &ready), Status::NotRequested);
         assert!(
