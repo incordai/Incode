@@ -431,6 +431,36 @@ pub(crate) fn password(path: &Path, msys: bool) -> Result<(String, String, Secre
     Ok((account, sid, Secret::from_string(text)))
 }
 
+/// The run-pool account `account`'s name, SID and password, from the record at `path`, for the helper's logon
+/// (helper.rs `launch_offline`). Only a name of the pool's own shape (`offline::POOL_PREFIX` and a number up to
+/// `offline::MAX_POOL`) that the record lists is accepted, and the account must still carry the recorded SID, so a
+/// spec cannot have the helper log on as any other account.
+pub(crate) fn pool_password(path: &Path, account: &str) -> Result<(String, String, Secret), String> {
+    let number = account
+        .strip_prefix(offline::POOL_PREFIX)
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| (1..=offline::MAX_POOL).contains(n));
+    if number.is_none() {
+        return Err(format!("{account} is not a run-pool account"));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let record = Record::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let entry = record
+        .pool
+        .into_iter()
+        .find(|p| p.account == account)
+        .ok_or_else(|| format!("{account} is not in the setup record's run pool"))?;
+    if account_sid(account).as_deref() != Some(entry.sid.as_str()) {
+        return Err(format!("{account} is not the account the setup made; set it up again"));
+    }
+    let mut plain = unprotect(&entry.password)
+        .map_err(|e| format!("the account {account}'s password cannot be read: {e}"))?;
+    let text = String::from_utf8(plain.clone());
+    zero(&mut plain);
+    let text = text.map_err(|_| format!("the account {account}'s password is damaged"))?;
+    Ok((account.to_string(), entry.sid, Secret::from_string(text)))
+}
+
 // ---- Setup. ----
 
 /// Run `insbx setup-windows` (or `--remove`): what it did, line by line.

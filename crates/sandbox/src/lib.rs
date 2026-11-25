@@ -124,17 +124,22 @@ pub struct EnterSpec {
     /// accepts it only when it is the setup record's.
     #[serde(default)]
     pub msys: Option<String>,
+    /// Windows, writes confined with the network allowed: the run-pool account the command runs as, with its own
+    /// normal token (`windows::offline::PoolAccount`). The helper accepts it only when the setup record names it.
+    #[serde(default)]
+    pub pool_account: Option<String>,
 }
 
 /// Who a run's command runs as, for its [`EnterSpec`]: the run's private SID
 /// and, under network deny or proxy on Windows, the offline account (or, for
-/// an `msys` run, the msys account).
+/// an `msys` run, the msys account), or, with the network allowed and a run pool, a pool account.
 struct RunIdentity {
     sid: Option<String>,
     root_sids: Vec<String>,
     offline: Offline,
     offline_record: Option<PathBuf>,
     msys: Option<String>,
+    pool_account: Option<String>,
 }
 
 impl RunIdentity {
@@ -147,17 +152,19 @@ impl RunIdentity {
             offline: Offline::No,
             offline_record: None,
             msys: None,
+            pool_account: None,
         }
     }
 
     /// Windows: the lease's SID when there is one, and the offline account
     /// when the setup is ready for this run (the msys account instead, with
-    /// `msys`).
+    /// `msys`; the run-pool account `pool_account` when the lease took one).
     #[cfg(windows)]
     fn of(
         lease: Option<&windows::acl::Lease>,
         offline: Option<&windows::offline::Ready>,
         msys: bool,
+        pool_account: Option<String>,
     ) -> Self {
         Self {
             sid: lease.map(|l| l.sid().to_string()),
@@ -168,7 +175,8 @@ impl RunIdentity {
                 Offline::No
             },
             offline_record: offline.map(|r| r.record.clone()),
-            msys: offline.filter(|_| msys).map(|ready| ready.msys_sid.clone()),
+            msys: offline.filter(|_| msys && pool_account.is_none()).map(|ready| ready.msys_sid.clone()),
+            pool_account,
         }
     }
 }
@@ -396,12 +404,21 @@ impl Sandbox {
         // Windows, network deny or proxy: the command runs as the offline
         // account, when `insbx setup-windows` has made it (otherwise the gap
         // was refused above, or accepted with --best-effort).
+        // Network allowed with the writes confined: a run-pool account when the setup made a pool, so the command
+        // runs with that account's normal token, which Windows TLS accepts (it refuses every write-restricted
+        // token; the owner, 2026-11-25). Without a pool, the write-restricted token as before.
         #[cfg(windows)]
         let mut offline = if self.policy.network.mode == NetMode::Allow {
-            None
+            if self.policy.fs.mode == FsMode::Off {
+                None
+            } else {
+                windows::setup::ready().as_ref().ok().filter(|r| !r.pool.is_empty()).cloned()
+            }
         } else {
             windows::setup::ready().as_ref().ok().cloned()
         };
+        #[cfg(windows)]
+        let mut pool_account: Option<String> = None;
         // The program as the helper will find it (the parent's PATH, which
         // the command's environment starts from), so the offline account
         // may read it: see `windows::offline_reads`.
@@ -421,6 +438,7 @@ impl Sandbox {
             &helper,
             program_path.as_deref(),
             &mut offline,
+            &mut pool_account,
         )?;
         // As the offline account, the command may only reach the loopback
         // ports the setup's filter permits: the proxy listens on one.
@@ -432,7 +450,7 @@ impl Sandbox {
         let environment = self.environment(&temp, proxy.as_ref(), block_interop);
         // Windows: who the command runs as. Elsewhere the caller, always.
         #[cfg(windows)]
-        let identity = RunIdentity::of(lease.as_ref(), offline.as_ref(), self.policy.fs.msys);
+        let identity = RunIdentity::of(lease.as_ref(), offline.as_ref(), self.policy.fs.msys, pool_account);
         #[cfg(not(windows))]
         let identity = RunIdentity::caller();
 
@@ -456,6 +474,7 @@ impl Sandbox {
             offline: identity.offline,
             offline_record: identity.offline_record,
             msys: identity.msys,
+            pool_account: identity.pool_account,
         };
         let spec_json = serde_json::to_string(&spec).map_err(|e| e.to_string())?;
 
@@ -528,6 +547,7 @@ impl Sandbox {
         helper: &Path,
         program: Option<&Path>,
         offline: &mut Option<windows::offline::Ready>,
+        pool_account: &mut Option<String>,
     ) -> Result<Option<windows::acl::Lease>, String> {
         if self.policy.fs.mode == FsMode::Off && offline.is_none() {
             return Ok(None);
@@ -543,6 +563,13 @@ impl Sandbox {
         // already gives it.
         let mut granted = grant.clone();
         granted.push(temp.path.clone());
+        // Network allowed (so `offline` is here only for its pool): this run takes a free pool account of its own,
+        // its lock held by the lease, granted per run like the msys account (no kept ACE, no shared grant).
+        let pool_run = self.policy.network.mode == NetMode::Allow && offline.is_some();
+        let pool = match offline.as_ref().filter(|_| pool_run) {
+            Some(ready) => Some(windows::acl::take_pool_account(&ready.pool)?),
+            None => None,
+        };
         let account = offline.as_ref().map(|ready| {
             let reads = windows::offline_reads(
                 &granted,
@@ -553,12 +580,12 @@ impl Sandbox {
             // An msys run uses the msys account, granted for this run alone
             // (`per_run`), and needs no parent listed: Git Bash does not
             // look the current folder up in its parent.
-            let msys = self.policy.fs.msys;
+            let msys = self.policy.fs.msys && pool.is_none();
             windows::acl::OfflineGrant {
-                user: if msys {
-                    ready.msys_sid.clone()
-                } else {
-                    ready.sid.clone()
+                user: match &pool {
+                    Some((_, _, sid)) => sid.clone(),
+                    None if msys => ready.msys_sid.clone(),
+                    None => ready.sid.clone(),
                 },
                 // PowerShell lists the current folder's parent to start in
                 // it at all.
@@ -573,9 +600,11 @@ impl Sandbox {
                     )
                 },
                 reads,
-                per_run: msys,
+                per_run: msys || pool.is_some(),
+                held: pool.as_ref().map(|(lock, _, _)| lock.clone()),
             }
         });
+        *pool_account = pool.map(|(_, name, _)| name);
         let msys = account.as_ref().is_some_and(|a| a.per_run);
         match windows::acl::Lease::acquire(&grant, &temp.path, account) {
             Ok(lease) => Ok(Some(lease)),
@@ -1029,6 +1058,7 @@ mod tests {
             offline: Offline::Launch,
             offline_record: Some(PathBuf::from(r"C:\ProgramData\insbx\offline.conf")),
             msys: None,
+            pool_account: None,
         }
     }
 

@@ -308,6 +308,7 @@ mod tests {
             offline: Offline::No,
             offline_record: None,
             msys: None,
+            pool_account: None,
         };
         serde_json::to_string(&spec).expect("encodes")
     }

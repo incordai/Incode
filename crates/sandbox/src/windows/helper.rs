@@ -173,6 +173,15 @@ fn token_for(spec: &EnterSpec) -> Result<Option<OwnedHandle>, Failure> {
     if spec.fs_mode == FsMode::Off {
         return Ok(None);
     }
+    // A run-pool run, in the second helper (running as its pool account): the command keeps the account's own,
+    // normal token. Its writes are confined by the account's grants alone (the lease granted it the roots and the
+    // temp directory for this run), and Windows TLS works in it, which it never does under a write-restricted token.
+    if spec.pool_account.is_some() {
+        if spec.offline != Offline::Inner {
+            return Err(sandbox("a run-pool run must run as its pool account; the command was not run"));
+        }
+        return Ok(None);
+    }
     match confining_token(spec) {
         Ok(t) => Ok(Some(t)),
         Err(e) if spec.strict => Err(sandbox(format!(
@@ -203,7 +212,8 @@ fn inner(spec: &EnterSpec, program: &OsString, args: &[OsString]) -> Result<i32,
     if let Err(e) = harden_own_process() {
         // An msys run (whose token trusts this account's own SID) never goes
         // on unprotected, whatever the mode.
-        if hardening_failure_refuses(spec.strict, spec.msys.is_some()) {
+        // A run-pool run neither: its command runs with this same account's own token.
+        if hardening_failure_refuses(spec.strict, spec.msys.is_some() || spec.pool_account.is_some()) {
             return Err(sandbox(format!(
                 "the helper could not protect itself from the command: {e}"
             )));
@@ -407,8 +417,12 @@ fn launch_offline(
     // An msys run logs on as the msys account, and its token trusts that
     // account's SID: the spec's SID must be the record's, so a spec cannot
     // name any other SID for the token to trust.
-    let (account, account_sid, password) =
-        super::setup::password(record, spec.msys.is_some()).map_err(sandbox)?;
+    // A run-pool run logs on as its pool account (the lease chose it and holds its lock), and the command keeps that
+    // account's own token ([`token_for`]).
+    let (account, account_sid, password) = match &spec.pool_account {
+        Some(name) => super::setup::pool_password(record, name).map_err(sandbox)?,
+        None => super::setup::password(record, spec.msys.is_some()).map_err(sandbox)?,
+    };
     if let Some(asked) = &spec.msys {
         if *asked != account_sid {
             return Err(sandbox(format!(

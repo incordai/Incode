@@ -184,7 +184,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenMutexW, ReleaseMutex, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateMutexW, OpenMutexW, ReleaseMutex, WaitForMultipleObjects, WaitForSingleObject,
+    SYNCHRONIZATION_SYNCHRONIZE,
 };
 
 use super::offline::{still_needed, Need};
@@ -243,6 +244,16 @@ pub(crate) struct OfflineGrant {
     /// Folders it may only list, by an ACE on the folder alone: the current
     /// folder's parent ([`super::offline_parents`]).
     pub parents: Vec<PathBuf>,
+    /// A run-pool account's lock, already taken by [`take_pool_account`] (which chose the account): held by the lease
+    /// for its whole life instead of the msys lock. A pool run is `per_run` too, and runs with the account's own token,
+    /// so it is also granted its private temp directory (the run's SID is in no token).
+    pub held: Option<std::sync::Arc<AccountLock>>,
+}
+
+impl std::fmt::Debug for AccountLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountLock")
+    }
 }
 
 impl OfflineGrant {
@@ -280,6 +291,7 @@ impl OfflineGrant {
             per_run: self.per_run,
             reads,
             parents,
+            held: self.held,
         })
     }
 }
@@ -377,7 +389,7 @@ pub(crate) struct Lease {
     /// An msys run: the lock that keeps msys runs one at a time, held to the
     /// end of the lease (after [`Drop`] has taken the grants back, being
     /// declared last).
-    _msys: Option<MsysLock>,
+    _msys: Option<std::sync::Arc<AccountLock>>,
 }
 
 impl std::fmt::Debug for Lease {
@@ -442,10 +454,12 @@ impl Lease {
             .map(|o| o.grantable(profile.as_deref()))
             .transpose()?;
         let msys = offline.as_ref().is_some_and(|o| o.per_run);
-        let (user, reads, parents) = match offline {
-            Some(o) => (Some(o.user), o.reads, o.parents),
-            None => (None, Vec::new(), Vec::new()),
+        let (user, reads, parents, held) = match offline {
+            Some(o) => (Some(o.user), o.reads, o.parents, o.held),
+            None => (None, Vec::new(), Vec::new(), None),
         };
+        // A run-pool account: its own token, so its private temp directory is granted to it per run as well.
+        let pool = held.is_some();
         // The offline account keeps its ACE on a read FOLDER; the msys
         // account keeps none, so all its reads are this run's.
         let (kept_reads, reads): (Vec<PathBuf>, Vec<PathBuf>) = if msys {
@@ -458,7 +472,10 @@ impl Lease {
         }
         // One msys run at a time, from before the sweep to the lease's end;
         // waits (and says so) while another holds it.
-        let msys_lock = msys.then(MsysLock::take).transpose()?;
+        let msys_lock = match held {
+            Some(lock) => Some(lock),
+            None => msys.then(MsysLock::take).transpose()?.map(std::sync::Arc::new),
+        };
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         sweep(dir);
         // Whatever the sweep could not take back, a run that trusts the msys
@@ -484,6 +501,9 @@ impl Lease {
             for root in &roots {
                 record.push_modify(root.clone(), file_id(root));
             }
+            if pool {
+                record.push_modify(temp[0].clone(), file_id(&temp[0]));
+            }
         }
         let mut lease = Self {
             record,
@@ -505,6 +525,9 @@ impl Lease {
         lease.keep_roots(&roots)?;
         if msys {
             lease.grant_msys_roots(&roots)?;
+            if pool {
+                lease.grant_msys_roots(&temp)?;
+            }
         }
         if let Some(user) = lease.record.user.clone() {
             for read in &kept_reads {
@@ -2123,47 +2146,60 @@ fn set_list(path: &Path, sid_text: &str, add: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The lock that keeps `msys` runs one at a time: the named mutex
-/// `Global\insbx-msys`, taken by [`Lease::acquire`] and held for the lease's
-/// whole life, released on drop. Same style as [`AclLock`], but it waits long
+/// The lock that keeps one account's runs one at a time: a named mutex, taken
+/// before [`Lease::acquire`] grants the account and held for the lease's whole
+/// life, released on drop. `Global\insbx-msys` for the msys account; for a
+/// run-pool account (`offline::PoolAccount`) `Global\insbx-run-N`, its own
+/// name ([`take_pool_account`]). Same style as [`AclLock`], but it waits long
 /// (a run is as long as its command) and says so first. A mutex abandoned by a
 /// process that died counts as taken, so a crash frees it. Like any Windows
 /// mutex it belongs to the thread that took it: a lease is made and dropped
 /// on one thread.
-struct MsysLock(HANDLE);
+pub(crate) struct AccountLock(HANDLE);
 
-impl MsysLock {
-    /// Take it, waiting up to [`MSYS_WAIT_MS`] for the msys run that holds it.
+/// The msys account's lock, as it always was.
+type MsysLock = AccountLock;
+
+impl AccountLock {
+    /// The msys account's lock, waiting up to [`MSYS_WAIT_MS`] for the msys run that holds it.
     fn take() -> Result<Self, String> {
         Self::take_within(MSYS_WAIT_MS, true)
     }
 
-    /// Take it, waiting up to `wait_ms` (`say`: print a line when it has to
-    /// wait).
+    /// The msys account's lock, waiting up to `wait_ms` (`say`: print a line when it has to wait).
     fn take_within(wait_ms: u32, say: bool) -> Result<Self, String> {
+        Self::named(MSYS_LOCK_NAME, wait_ms, say, "another msys run is in progress", "msys runs go one at a time")
+    }
+
+    /// The mutex `name`, made if new, not yet waited on. Owned, or an error.
+    fn open(name: &str) -> Result<HANDLE, String> {
         // SAFETY: a NUL-terminated name; no security attributes, so the
-        // handle is not inherited by the command; the handle is owned by
-        // the guard, or closed on the error paths.
+        // handle is not inherited by the command.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr()) };
+        if handle.is_null() {
+            Err(last_error("CreateMutexW"))
+        } else {
+            Ok(handle)
+        }
+    }
+
+    /// Take the mutex `name`, waiting up to `wait_ms`; `busy` and `why` word the line said while waiting and the
+    /// refusal past it.
+    fn named(name: &str, wait_ms: u32, say: bool, busy: &str, why: &str) -> Result<Self, String> {
+        let handle = Self::open(name)?;
+        // SAFETY: the handle is owned here: kept by the guard, or closed on the error path.
         unsafe {
-            let handle = CreateMutexW(std::ptr::null(), 0, wide(MSYS_LOCK_NAME).as_ptr());
-            if handle.is_null() {
-                return Err(last_error("CreateMutexW"));
-            }
             let mut waited = WaitForSingleObject(handle, 0);
             if waited == WAIT_TIMEOUT {
                 if say {
-                    eprintln!(
-                        "insbx: another msys run is in progress; waiting for it to end \
-                         (msys runs go one at a time)"
-                    );
+                    eprintln!("insbx: {busy}; waiting for it to end ({why})");
                 }
                 waited = WaitForSingleObject(handle, wait_ms);
             }
             if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
                 CloseHandle(handle);
                 return Err(format!(
-                    "another msys run held {MSYS_LOCK_NAME} for {} seconds; not waiting longer \
-                     (msys runs go one at a time)",
+                    "{busy}: {name} was held for {} seconds; not waiting longer ({why})",
                     wait_ms.div_ceil(1000)
                 ));
             }
@@ -2172,7 +2208,83 @@ impl MsysLock {
     }
 }
 
-impl Drop for MsysLock {
+/// The lock name of a run-pool account (`offline::PoolAccount`).
+pub(crate) fn pool_lock_name(account: &str) -> String {
+    format!("Global\\{account}")
+}
+
+/// Take a free run-pool account for this run: the first of `pool` (`(name, SID)`, the setup's, in order) whose lock
+/// nobody holds, or, when every one is held, the first that frees within [`MSYS_WAIT_MS`]. The lock is held for the
+/// whole run ([`OfflineGrant::held`]), so no two runs ever use one account and neither can write the other's roots
+/// (the owner, 2026-11-25). Called by `crate::Sandbox::windows_lease` (lib.rs).
+///
+/// # Errors
+/// With no pool, when a lock cannot be made, or when every account stays busy past the wait.
+pub(crate) fn take_pool_account(pool: &[(String, String)]) -> Result<(std::sync::Arc<AccountLock>, String, String), String> {
+    take_pool_account_within(pool, MSYS_WAIT_MS, true)
+}
+
+/// [`take_pool_account`] waiting at most `wait_ms` (`say`: print a line when it has to wait), for the tests.
+fn take_pool_account_within(
+    pool: &[(String, String)],
+    wait_ms: u32,
+    say: bool,
+) -> Result<(std::sync::Arc<AccountLock>, String, String), String> {
+    if pool.is_empty() {
+        return Err("the run pool is not set up (insbx setup-windows --pool)".to_string());
+    }
+    let mut handles = Vec::with_capacity(pool.len());
+    for (name, _) in pool {
+        match AccountLock::open(&pool_lock_name(name)) {
+            Ok(h) => handles.push(h),
+            Err(e) => {
+                // SAFETY: each handle was opened above and is closed once.
+                handles.into_iter().for_each(|h| unsafe {
+                    CloseHandle(h);
+                });
+                return Err(e);
+            }
+        }
+    }
+    // SAFETY: valid handles owned here; exactly one is kept (by the guard), the rest are closed.
+    unsafe {
+        let mut taken = handles.iter().position(|&h| {
+            let w = WaitForSingleObject(h, 0);
+            w == WAIT_OBJECT_0 || w == WAIT_ABANDONED
+        });
+        if taken.is_none() {
+            if say {
+                eprintln!("insbx: every run account is in use; waiting for a run to end (one run per account)");
+            }
+            let w = WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, wait_ms);
+            let n = handles.len() as u32;
+            if (WAIT_OBJECT_0..WAIT_OBJECT_0 + n).contains(&w) {
+                taken = Some((w - WAIT_OBJECT_0) as usize);
+            } else if (WAIT_ABANDONED..WAIT_ABANDONED + n).contains(&w) {
+                taken = Some((w - WAIT_ABANDONED) as usize);
+            }
+        }
+        let Some(i) = taken else {
+            handles.into_iter().for_each(|h| {
+                CloseHandle(h);
+            });
+            return Err(format!(
+                "every one of the {} run accounts stayed in use for {} seconds; not waiting longer (one run per account)",
+                pool.len(),
+                wait_ms.div_ceil(1000)
+            ));
+        };
+        for (j, h) in handles.iter().enumerate() {
+            if j != i {
+                CloseHandle(*h);
+            }
+        }
+        let (name, sid) = pool[i].clone();
+        Ok((std::sync::Arc::new(AccountLock(handles[i])), name, sid))
+    }
+}
+
+impl Drop for AccountLock {
     fn drop(&mut self) {
         // SAFETY: owned, held, released and closed once.
         unsafe {
@@ -2568,6 +2680,7 @@ mod tests {
                 per_run: true,
                 reads: Vec::new(),
                 parents: Vec::new(),
+                held: None,
             }),
         )
         .expect("an msys lease");
@@ -2603,6 +2716,75 @@ mod tests {
             .any(|r| r.modify.contains(&root));
         assert!(!left, "the record was removed");
         revoke_kept(&root, &[]).expect("cleanup");
+    }
+
+    /// A RUN-POOL LEASE (the owner, 2026-11-25): the account is granted the roots AND the run's temp directory for this
+    /// run (it runs with its own token, which carries no run SID), all of it taken back at drop; and the pool account's
+    /// lock is held for the lease's life, so a second run cannot take that account until the first ends. The account
+    /// is a made-up SID and the pool names made-up accounts, so no setup is needed.
+    #[test]
+    fn a_pool_lease_grants_root_and_temp_per_run_and_holds_its_account() {
+        let dir = data_drive_folder();
+        let root = dir.path().join("root");
+        let temp = dir.path().join("t");
+        std::fs::create_dir(&root).expect("root");
+        std::fs::create_dir(&temp).expect("temp");
+        let account = "S-1-5-21-7777777-7777777-7777777-4343";
+        let pool = vec![(format!("insbx-run-test-{}", std::process::id()), account.to_string())];
+
+        let (lock, name, sid) = take_pool_account_within(&pool, 1_000, false).expect("a free account");
+        assert_eq!((name.as_str(), sid.as_str()), (pool[0].0.as_str(), account));
+        let lease = Lease::acquire(
+            std::slice::from_ref(&root),
+            &temp,
+            Some(OfflineGrant { user: sid, per_run: true, reads: Vec::new(), parents: Vec::new(), held: Some(lock) }),
+        )
+        .expect("a pool lease");
+        for path in [&root, &temp] {
+            assert!(acl_of(path).contains(account), "granted for the run: {}", path.display());
+        }
+        // Taken: another run waits for it, and is refused past its wait.
+        let pool2 = pool.clone();
+        let busy = std::thread::spawn(move || take_pool_account_within(&pool2, 200, false).map(|_| ()))
+            .join()
+            .expect("thread");
+        assert!(busy.is_err(), "the account is this run's alone while its lease lives");
+        drop(lease);
+        for path in [&root, &temp] {
+            assert!(!acl_of(path).contains(account), "taken back: {}", path.display());
+        }
+        let pool3 = pool.clone();
+        let free = std::thread::spawn(move || take_pool_account_within(&pool3, 1_000, false).map(|_| ()))
+            .join()
+            .expect("thread");
+        assert!(free.is_ok(), "free again once the lease is gone: {free:?}");
+        revoke_kept(&root, &[]).expect("cleanup");
+    }
+
+    /// Two runs at once get two different pool accounts; with none free and none freeing, a run is refused with why.
+    #[test]
+    fn concurrent_runs_get_different_pool_accounts() {
+        let id = std::process::id();
+        let pool = vec![
+            (format!("insbx-run-two-{id}-a"), "S-1-5-21-1-2-3-5001".to_string()),
+            (format!("insbx-run-two-{id}-b"), "S-1-5-21-1-2-3-5002".to_string()),
+        ];
+        let (first, a, _) = take_pool_account_within(&pool, 1_000, false).expect("first");
+        let p = pool.clone();
+        // A mutex belongs to the thread that took it: the thread hands back the name it took, and its lock goes with
+        // the thread.
+        let second = std::thread::spawn(move || take_pool_account_within(&p, 1_000, false).map(|(_, n, _)| n))
+            .join()
+            .expect("thread");
+        let b = second.expect("second");
+        assert_ne!(a, b, "two runs, two accounts");
+        let p = vec![pool[0].clone()];
+        let refused = std::thread::spawn(move || take_pool_account_within(&p, 200, false).map(|_| ()))
+            .join()
+            .expect("thread");
+        assert!(refused.is_err_and(|e| e.contains("stayed in use")), "the only account is held");
+        drop(first);
+        assert!(take_pool_account_within(&[], 10, false).is_err_and(|e| e.contains("not set up")));
     }
 
     /// A made-up msys account, and another one (ACEs and records name any SID).
@@ -3016,6 +3198,7 @@ mod tests {
                 per_run: true,
                 reads: Vec::new(),
                 parents: Vec::new(),
+                held: None,
             }),
         )
         .expect("an msys lease");
