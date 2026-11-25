@@ -47,7 +47,9 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT,
     PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SID_NAME_USE,
 };
-use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, GetDriveTypeW, GetLogicalDrives, FILE_ATTRIBUTE_REPARSE_POINT,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
     KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
@@ -370,6 +372,7 @@ fn probe() -> Result<Ready, String> {
         msys_sid: record.msys.sid,
         proxy_ports: record.proxy_ports,
         record: path,
+        shared_closed: !record.closed.is_empty(),
         pool: record.pool.into_iter().map(|p| (p.account, p.sid)).collect(),
     })
 }
@@ -599,6 +602,22 @@ fn install(args: &SetupArgs) -> Result<Vec<String>, String> {
         ports.1
     ));
 
+    // 3b. The places every user may write, closed to the run pool (its token has Authenticated Users off, but not
+    // Users or Everyone). The old pool's entries are replaced, so a smaller pool leaves none behind.
+    let closed = if pool.is_empty() {
+        Vec::new()
+    } else {
+        let deny: Vec<String> = pool.iter().map(|p| p.sid.clone()).collect();
+        let mut known = deny.clone();
+        for old in previous.iter().flat_map(|p| p.pool.iter()) {
+            if !known.contains(&old.sid) {
+                known.push(old.sid.clone());
+            }
+        }
+        let before = previous.as_ref().map(|p| p.closed.clone()).unwrap_or_default();
+        close_shared_places(&deny, &known, &before, &mut report)?
+    };
+
     // 4. The record, last: its presence says everything above is in place.
     let record = Record {
         account: ACCOUNT.to_string(),
@@ -613,6 +632,7 @@ fn install(args: &SetupArgs) -> Result<Vec<String>, String> {
             password: msys_sealed,
         },
         pool,
+        closed,
     };
     write_record(&record)?;
     report.push(format!(
@@ -955,6 +975,102 @@ fn write_record(record: &Record) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// The groups every account holds (beside `Authenticated Users`, which a pool command's token has switched off,
+/// `super::token::plain`) that a folder may let write: `Users`, `Everyone`, `INTERACTIVE`.
+const EVERY_USER: &[&str] = &["S-1-5-32-545", "S-1-1-0", "S-1-5-4"];
+
+/// `DRIVE_FIXED`, spelled numerically.
+const DRIVE_FIXED: u32 = 3;
+
+/// The places every user may write, which the run pool must not (the owner, 2026-11-26: "close the gaps"), each with
+/// whether its deny reaches everything beneath: `C:\Users\Public` (inherited: it is user data), each fixed drive's
+/// root, `ProgramData` and `Windows\Temp` (the folder alone: no new file or folder in it, no walk through the system's
+/// folders), and each folder directly in `ProgramData` whose ACL lets every user write (inherited: an app's shared
+/// data).
+fn shared_places() -> Vec<offline::ClosedPlace> {
+    use offline::ClosedPlace;
+    let env_dir = |name: &str, fallback: &str| {
+        std::env::var_os(name).map_or_else(|| PathBuf::from(fallback), PathBuf::from)
+    };
+    let mut out = vec![ClosedPlace { path: env_dir("PUBLIC", r"C:\Users\Public"), inherited: true }];
+    // SAFETY: no arguments; a bit mask of the drive letters.
+    let drives = unsafe { GetLogicalDrives() };
+    for n in 0..26u32 {
+        if drives & (1 << n) == 0 {
+            continue;
+        }
+        let root = format!("{}:\\", char::from(b'A' + n as u8));
+        // SAFETY: a NUL-terminated root path.
+        if unsafe { GetDriveTypeW(wide(&root).as_ptr()) } == DRIVE_FIXED {
+            out.push(ClosedPlace { path: PathBuf::from(root), inherited: false });
+        }
+    }
+    let program_data = env_dir("ProgramData", r"C:\ProgramData");
+    out.push(ClosedPlace { path: program_data.clone(), inherited: false });
+    out.push(ClosedPlace { path: env_dir("SystemRoot", r"C:\Windows").join("Temp"), inherited: false });
+    let every_user: Vec<_> = EVERY_USER.iter().filter_map(|s| sid(s).ok()).collect();
+    if let Ok(entries) = std::fs::read_dir(&program_data) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let plain_dir = std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+            if plain_dir && every_user.iter().any(|who| acl::allows_more_than_read(&path, who)) {
+                out.push(ClosedPlace { path, inherited: true });
+            }
+        }
+    }
+    out.retain(|p| p.path.is_dir());
+    out
+}
+
+/// Close the places every user may write ([`shared_places`]) to the pool accounts `deny` (one deny entry each,
+/// `super::deny`), taking off what an earlier setup wrote for any account of `known` (the old pool's too) on a place
+/// it no longer closes. A drive root, `Public`, `ProgramData` or `Windows\Temp` that cannot be closed fails the setup;
+/// an app folder that cannot is said and left out. Returns what is closed now, for the record. Called by [`install`].
+fn close_shared_places(
+    deny: &[String],
+    known: &[String],
+    previous: &[offline::ClosedPlace],
+    report: &mut Vec<String>,
+) -> Result<Vec<offline::ClosedPlace>, String> {
+    let places = shared_places();
+    for old in previous.iter().filter(|o| o.path.exists() && !places.iter().any(|p| p.path == o.path)) {
+        if let Err(e) = super::deny::set_denies(&old.path, known, &[], old.inherited) {
+            report.push(format!("{} could not be reopened as it was: {e}", old.path.display()));
+        }
+    }
+    let program_data = std::env::var_os("ProgramData").map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+    let mut closed = Vec::new();
+    for place in places {
+        match super::deny::set_denies(&place.path, known, deny, place.inherited) {
+            Ok(()) => {
+                report.push(format!(
+                    "the run pool may not write {}{}",
+                    place.path.display(),
+                    if place.inherited { " or anything in it" } else { " (no new file or folder in it)" }
+                ));
+                closed.push(place);
+            }
+            Err(e) if place.inherited && place.path.parent() == Some(program_data.as_path()) => {
+                report.push(format!("{} could not be closed to the run pool, left as it is: {e}", place.path.display()));
+            }
+            Err(e) => return Err(format!("{} could not be closed to the run pool: {e}", place.path.display())),
+        }
+    }
+    Ok(closed)
+}
+
+/// Take the run pool's deny entries off every place an earlier setup closed ([`close_shared_places`]), for `--remove`.
+fn reopen_shared_places(record: &offline::Record, report: &mut Vec<String>, failed: &mut Vec<String>) {
+    let known: Vec<String> = record.pool.iter().map(|p| p.sid.clone()).collect();
+    for place in record.closed.iter().filter(|p| p.path.exists()) {
+        match super::deny::set_denies(&place.path, &known, &[], place.inherited) {
+            Ok(()) => report.push(format!("the run pool's deny on {} removed", place.path.display())),
+            Err(e) => failed.push(format!("{}: {e}", place.path.display())),
+        }
+    }
+}
+
 /// Delete the local account `name` and its sign-in screen entry. Called by [`install`] for a pool account beyond a
 /// smaller `--pool`, and by [`remove`] for every account.
 fn remove_account(name: &str) -> Result<(), String> {
@@ -986,6 +1102,10 @@ fn remove() -> Result<Vec<String>, String> {
     let record = text.as_deref().and_then(|t| Record::parse(t).ok());
     // The read folders of a version-1 record (the offline account's alone).
     let legacy = text.as_deref().and_then(Record::legacy_reads);
+    // The shared places first, while the pool accounts (and so their SIDs) still exist.
+    if let Some(record) = &record {
+        reopen_shared_places(record, &mut report, &mut failed);
+    }
     let accounts = insbx_accounts();
     for name in accounts.iter().map(String::as_str) {
         let Some(account) = account_sid(name) else {

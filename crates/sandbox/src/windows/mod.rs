@@ -131,7 +131,7 @@ use crate::Status;
 pub(crate) mod acl;
 #[cfg(windows)]
 pub(crate) mod cred;
-pub(crate) mod label;
+pub(crate) mod deny;
 #[cfg(windows)]
 mod helper;
 #[cfg(windows)]
@@ -315,11 +315,19 @@ pub fn fs_status(fs: &Fs, net: NetMode, setup: &Result<offline::Ready, String>) 
         _ => "writes only beneath the writable roots and the run's private temp directory",
     };
     if let Some(ready) = setup.as_ref().ok().filter(|r| net == NetMode::Allow && !r.pool.is_empty()) {
+        // The places every user may write are closed only once the setup did so (`setup::close_shared_places`).
+        let shared = if ready.shared_closed {
+            "the places every user may write (C:\\Users\\Public, new entries at a drive root, in ProgramData or \
+             Windows\\Temp, an app folder every user may write) are closed to it by the setup"
+        } else {
+            "it also may write where Users or Everyone may (run `insbx setup-windows` again to close those)"
+        };
         return Status::Enforced(format!(
-            "a run-pool account of its own ({} accounts, insbx-run-N), with its normal token so Windows TLS \
-             works, at Low integrity: {writes}, each granted to that account and labelled Low for this run alone \
-             and given back after it, and nowhere else whatever a folder grants; it reads what Users may and what \
-             the run grants it; package caches are the run's own",
+            "a run-pool account of its own ({} accounts, insbx-run-N), with its normal token, the Authenticated \
+             Users group switched off, so Windows TLS and Git Bash work: {writes}, each granted to that account for \
+             this run alone and taken back after it, never another run's or project's; {shared}; it reads what \
+             Users may and what the run grants it (the user's own tool folders kept); package caches are the run's \
+             own",
             ready.pool.len()
         ));
     }
@@ -1517,19 +1525,27 @@ mod tests {
         assert!(matches!(fs_status(&fs, NetMode::Deny, &none), Status::Enforced(s) if s.contains("insbx-msys")));
         fs.msys = false;
         assert!(matches!(fs_status(&fs, NetMode::Deny, &none), Status::Enforced(s) if !s.contains("msys")));
-        // With the network allowed and a run pool set up: the pool account's own token at Low integrity, which writes
-        // nowhere but the run's folders (Watchman keys on this: it uses the pool only when the line no longer says
-        // the run may also write where Users or Everyone may).
-        let pooled = Ok(offline::Ready {
+        // With the network allowed and a run pool set up: the pool account's own token with Authenticated Users off.
+        // Until the setup closed the places every user may write, the line says the run may still write there
+        // (Watchman keys on this: it uses the pool only when the line no longer says so).
+        let mut ready = offline::Ready {
             sid: "S-1-5-21-1-1009".into(),
             msys_sid: "S-1-5-21-1-1010".into(),
             proxy_ports: offline::DEFAULT_PROXY_PORTS,
             record: PathBuf::from(r"C:\ProgramData\insbx\offline.conf"),
             pool: vec![("insbx-run-1".into(), "S-1-5-21-1-1011".into())],
-        });
+            shared_closed: false,
+        };
+        let s = fs_status(&fs, NetMode::Allow, &Ok(ready.clone()));
+        assert!(
+            matches!(&s, Status::Enforced(t) if t.contains("run-pool account") && t.contains("Users or Everyone may")),
+            "{s:?}"
+        );
+        ready.shared_closed = true;
+        let pooled = Ok(ready);
         let s = fs_status(&fs, NetMode::Allow, &pooled);
         assert!(
-            matches!(&s, Status::Enforced(t) if t.contains("run-pool account") && t.contains("Low integrity")
+            matches!(&s, Status::Enforced(t) if t.contains("run-pool account") && t.contains("Authenticated Users")
                 && !t.contains("Users or Everyone may")),
             "{s:?}"
         );
@@ -1555,6 +1571,7 @@ mod tests {
             proxy_ports: offline::DEFAULT_PROXY_PORTS,
             record: PathBuf::from(r"C:\ProgramData\insbx\offline.conf"),
             pool: Vec::new(),
+            shared_closed: false,
         });
         assert!(!net_status(NetMode::Deny, &ready).is_gap());
         assert!(!net_status(NetMode::Proxy, &ready).is_gap());

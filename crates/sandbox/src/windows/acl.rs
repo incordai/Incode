@@ -181,7 +181,7 @@ use windows_sys::Win32::Security::{
     SE_DACL_PROTECTED, SUB_CONTAINERS_AND_OBJECTS_INHERIT, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenMutexW, ReleaseMutex, WaitForMultipleObjects, WaitForSingleObject,
@@ -205,12 +205,8 @@ const READ_EXECUTE: u32 = 0x0012_00A9;
 /// attributes of what is in it; no file's contents, no ACL, no write.
 const LIST_ONLY: u32 = 0x0010_00A1;
 /// The rights the user keeps beneath a root the offline account writes to:
-/// what owning a file gives, reading and changing its ACL, and changing its
-/// label (`WRITE_OWNER`): a run-pool run labels its roots Low
-/// (`super::label`), and a folder whose user has only what an inherited
-/// `Authenticated Users: Modify` and ownership give (any folder made at a
-/// drive root) refused that with error 5 (measured 2026-11-25).
-const ACL_RIGHTS: u32 = READ_CONTROL | WRITE_DAC | WRITE_OWNER;
+/// what owning a file gives, reading and changing its ACL.
+const ACL_RIGHTS: u32 = READ_CONTROL | WRITE_DAC;
 /// OWNER RIGHTS, `S-1-3-4`: the ACE for it replaces the rights an owner holds
 /// implicitly (`READ_CONTROL | WRITE_DAC`) with the ACE's own.
 const OWNER_RIGHTS: &str = "S-1-3-4";
@@ -251,7 +247,7 @@ pub(crate) struct OfflineGrant {
     /// A run-pool account: the user's own tool folders ([`super::user_tool_dirs`]: the PATH's folders inside the
     /// profile, npm's among them), granted for READING and KEPT, so the user's tools start in every run (the owner,
     /// 2026-11-25: "how will agents test if they can't") and a large toolchain is walked once per account, not per run.
-    /// Reading only: a Low process writes nothing it was not labelled (`super::label`).
+    /// Reading only (`READ_EXECUTE`).
     pub tools: Vec<PathBuf>,
     /// A run-pool account's lock, already taken by [`take_pool_account`] (which chose the account): held by the lease
     /// for its whole life instead of the msys lock. A pool run is `per_run` too, and runs with the account's own token,
@@ -400,8 +396,6 @@ pub(crate) struct Lease {
     account_roots: Vec<PathBuf>,
     /// An msys run: the account's ACEs are this run's alone, none kept.
     msys: bool,
-    /// A run-pool run: its folders' Low labels (`super::label`), given back after [`Drop`] has taken the grants back.
-    labels: Option<super::label::LabelLease>,
     /// The named mutex that tells a later sweep this run is alive.
     _alive: OwnedHandle,
     /// An msys run: the lock that keeps msys runs one at a time, held to the
@@ -533,7 +527,6 @@ impl Lease {
             walked: Vec::new(),
             account_roots: Vec::new(),
             msys,
-            labels: None,
             _alive: alive,
             _msys: msys_lock,
         };
@@ -674,11 +667,6 @@ impl Lease {
     /// restricting SIDs, and the only root SIDs it carries.
     pub(crate) fn root_sids(&self) -> &[String] {
         &self.root_sids
-    }
-
-    /// A run-pool run's Low labels, held as long as this lease (`crate::Sandbox::windows_lease`).
-    pub(crate) fn hold_labels(&mut self, labels: super::label::LabelLease) {
-        self.labels = Some(labels);
     }
 }
 
@@ -913,8 +901,9 @@ fn creator_owner_source(path: &Path) -> Option<PathBuf> {
 const LEFTOVER_CAP: usize = 100;
 
 /// Whether `path`'s DACL has an allow ACE for `trustee` that grants more than
-/// [`READ_EXECUTE`]. A DACL that cannot be read counts as no.
-fn allows_more_than_read(path: &Path, trustee: &LocalPtr) -> bool {
+/// [`READ_EXECUTE`]. A DACL that cannot be read counts as no. Also asked by `super::setup::shared_places` (which
+/// folders every user may write).
+pub(crate) fn allows_more_than_read(path: &Path, trustee: &LocalPtr) -> bool {
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
     // SAFETY: as in `passes_down`: the DACL points into `descriptor`, freed
@@ -1106,7 +1095,7 @@ fn keep_root(root: &Path, user: Option<&str>, msys: bool) -> Result<(String, boo
 /// once, checked by one ACL read after that.
 /// A run-pool account's KEPT writable root (`--keep-w`: an agent's own state folder): `Modify` for `user`, with the
 /// user's own ACL rights beneath it ([`keep_acl_rights`]), granted once and kept, so a later run only reads the ACL.
-/// Its Low label is kept the same way (`super::label::keep_low`). Called by `crate::Sandbox::windows_lease`.
+/// Called by `crate::Sandbox::windows_lease`.
 ///
 /// # Errors
 /// When the grant cannot be made (it is taken off again, so a later run tries again).
@@ -2349,7 +2338,7 @@ impl Drop for AccountLock {
 /// The cross-process lock around an ACL change, released on drop. A
 /// Windows mutex is recursive for the thread that holds it, so a caller may
 /// hold it across several [`change`]s, which each take it again. Also taken by
-/// `super::label` around its deny entries, so they never interleave with a grant.
+/// `super::deny` around its deny entries, so they never interleave with a grant.
 pub(crate) struct AclLock(HANDLE);
 
 impl AclLock {

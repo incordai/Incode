@@ -192,6 +192,18 @@ pub struct Record {
     pub msys: MsysAccount,
     /// The run pool ([`PoolAccount`]); empty until `insbx setup-windows --pool` made it.
     pub pool: Vec<PoolAccount>,
+    /// The places every user may write that the setup closed to the pool accounts (`setup::close_shared_places`,
+    /// `super::deny`), each with whether its deny is inherited by everything beneath; `--remove` takes them off.
+    pub closed: Vec<ClosedPlace>,
+}
+
+/// One place every user may write, closed to the run pool by a deny entry per pool account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedPlace {
+    pub path: PathBuf,
+    /// The deny reaches everything beneath (`C:\Users\Public`, an app folder every user may write), not only the
+    /// folder itself (a drive root, `ProgramData`, `Windows\Temp`: no new file or folder in it).
+    pub inherited: bool,
 }
 
 impl Record {
@@ -215,6 +227,9 @@ impl Record {
         text.push_str(&format!("msys-password {}\n", hex(&self.msys.password)));
         for p in &self.pool {
             text.push_str(&format!("pool {} {} {}\n", p.account, p.sid, hex(&p.password)));
+        }
+        for c in &self.closed {
+            text.push_str(&format!("closed {} {}\n", u8::from(c.inherited), c.path.display()));
         }
         text
     }
@@ -241,11 +256,20 @@ impl Record {
         let (mut msys_account, mut msys_sid, mut msys_password) = (None, None, None);
         let mut reads = Vec::new();
         let mut pool = Vec::new();
+        let mut closed = Vec::new();
         for line in lines {
             let Some((key, value)) = line.split_once(' ') else {
                 continue;
             };
             match key {
+                "closed" => {
+                    let (inherited, path) = match value.split_once(' ') {
+                        Some(("1", path)) if !path.is_empty() => (true, path),
+                        Some(("0", path)) if !path.is_empty() => (false, path),
+                        _ => return Err(format!("the record's closed line is malformed: {value}")),
+                    };
+                    closed.push(ClosedPlace { path: PathBuf::from(path), inherited });
+                }
                 "pool" => {
                     let mut parts = value.split(' ');
                     let (Some(account), Some(sid), Some(sealed), None) =
@@ -305,6 +329,7 @@ impl Record {
                     .ok_or("the record has no msys account password")?,
             },
             pool,
+            closed,
         })
     }
 
@@ -712,6 +737,9 @@ pub struct Ready {
     /// The run pool's accounts, `(name, SID)`, each checked to exist with its recorded SID ([`PoolAccount`]); empty
     /// when the setup made no pool.
     pub pool: Vec<(String, String)>,
+    /// The setup closed the places every user may write to the pool ([`Record::closed`]). Without it a pool run may
+    /// still write there, and `insbx check` says so (Watchman then does not use the pool).
+    pub shared_closed: bool,
 }
 
 /// How to get layer 2, for messages.
@@ -795,7 +823,27 @@ mod tests {
                 password: vec![0xde, 0xad, 0xbe, 0xef],
             },
             pool: Vec::new(),
+            closed: Vec::new(),
         }
+    }
+
+    /// The places the setup closed round-trip in the record, with whether each deny is inherited; a record from
+    /// before them reads with none, and a malformed line is refused (the owner, 2026-11-26).
+    #[test]
+    fn the_closed_places_round_trip_and_a_bad_line_is_refused() {
+        let mut r = record();
+        r.closed = vec![
+            ClosedPlace { path: PathBuf::from(r"C:\Users\Public"), inherited: true },
+            ClosedPlace { path: PathBuf::from(r"C:\ProgramData"), inherited: false },
+            ClosedPlace { path: PathBuf::from(r"C:\ProgramData\Some App"), inherited: true },
+        ];
+        let text = r.to_text();
+        assert!(text.contains("\nclosed 1 C:\\Users\\Public\n"), "{text}");
+        assert!(text.contains("\nclosed 0 C:\\ProgramData\n"), "{text}");
+        assert_eq!(Record::parse(&text).expect("parses"), r);
+        assert!(Record::parse(&record().to_text()).expect("old record").closed.is_empty());
+        let bad = format!("{}closed 2 C:\\x\n", record().to_text());
+        assert!(Record::parse(&bad).unwrap_err().contains("closed line is malformed"));
     }
 
     /// The run pool round-trips in the record; a record with no pool lines (one made before the pool) reads with an
@@ -1099,6 +1147,7 @@ mod tests {
             proxy_ports: (5000, 5003),
             record: PathBuf::from(r"C:\ProgramData\insbx\offline.conf"),
             pool: Vec::new(),
+            shared_closed: false,
         });
         assert_eq!(net_status(NetMode::Allow, &ready), Status::NotRequested);
         assert!(

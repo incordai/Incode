@@ -9,11 +9,10 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW,
 };
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, DuplicateTokenEx, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation,
-    SecurityImpersonation, SetTokenInformation, TokenIntegrityLevel, TokenPrimary,
+    CreateRestrictedToken, GetSecurityDescriptorDacl, GetTokenInformation, SetTokenInformation,
     TokenDefaultDacl, TokenElevation, TokenLogonSid, TokenUser, ACL, DISABLE_MAX_PRIVILEGE,
     SID_AND_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT, TOKEN_DEFAULT_DACL,
-    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
     WRITE_RESTRICTED,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -145,16 +144,29 @@ pub(crate) fn restricted(
     }
 }
 
-/// A run-pool run's token (`offline::PoolAccount`): a primary copy of this process's own token (the second helper's,
-/// so the pool account's), NOT restricted, at LOW integrity, with a default DACL of its own that lets the command open
-/// its own process and token ([`super::default_dacl_sddl`], for the account and the run's SID). Low integrity is what
-/// confines its writes to this run's folders, which `super::label` labels Low: the account is an authenticated user,
-/// and folders made at a drive root grant those Modify (measured 2026-11-25). Made before the helper locks itself
-/// (`helper.rs` `inner`, `harden_own_process`): a command started on the helper's own token after that inherits the
-/// locked default DACL and may not query its own token (measured 2026-11-25: Windows `whoami` "Access is denied",
-/// Git Bash "couldn't create signal pipe", node crashing, schannel "SEC_E_SECPKG_NOT_FOUND").
+/// Authenticated Users, S-1-5-11.
+const AUTHENTICATED_USERS: &str = "S-1-5-11";
+
+/// A run-pool run's token (`offline::PoolAccount`): this process's own token (the second helper's, so the pool
+/// account's) with the AUTHENTICATED USERS group made deny-only, and a default DACL of its own that lets the command open
+/// its own process and token ([`super::default_dacl_sddl`], for the account and the run's SID).
+///
+/// Why that group (the owner, 2026-11-26): the account is an authenticated user, and a folder made at a drive root
+/// grants `Authenticated Users` Modify, so a run confined to one folder wrote into another project (measured
+/// 2026-11-25). With the group deny-only it lets nothing through, so the run writes only where its own account was
+/// granted (this run's folders, kept agent folders), and never another run's. `Users` stays: Windows' own folders are
+/// read through it. The places every user may write are closed to the pool by the setup
+/// (`setup::close_shared_places`). No restricting SIDs: Windows TLS refuses a write-restricted token, and this is not
+/// one. Low integrity was tried and dropped: no msys program (Git Bash, git hooks) can start at Low (measured
+/// 2026-11-26, `NtCreateDirectoryObject` in `BaseNamedObjects` denied), nor can ping.
+///
+/// Made before the helper locks itself (`helper.rs` `inner`, `harden_own_process`): a command started on the helper's
+/// own token after that inherits the locked default DACL and may not query its own token (measured 2026-11-25: Windows
+/// `whoami` "Access is denied", Git Bash "couldn't create signal pipe", node crashing, schannel
+/// "SEC_E_SECPKG_NOT_FOUND").
 pub(crate) fn plain(run_sid: &str) -> Result<OwnedHandle, String> {
-    // SAFETY: Win32 handle work; each call is checked and every handle this owns is closed.
+    // SAFETY: Win32 handle work; each call is checked and every handle this owns is closed. The SID outlives the call
+    // that reads it.
     unsafe {
         let mut base: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL, &mut base) == 0 {
@@ -162,45 +174,31 @@ pub(crate) fn plain(run_sid: &str) -> Result<OwnedHandle, String> {
         }
         let base = OwnedHandle(base);
         let user = token_user_sid(base.0)?;
+        let authenticated = sid(AUTHENTICATED_USERS)?;
+        let disable = [SID_AND_ATTRIBUTES {
+            Sid: authenticated.0,
+            Attributes: 0,
+        }];
         let mut token: HANDLE = std::ptr::null_mut();
-        if DuplicateTokenEx(base.0, TOKEN_ALL, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut token) == 0 {
-            return Err(last_error("DuplicateTokenEx"));
+        if CreateRestrictedToken(
+            base.0,
+            0,
+            disable.len() as u32,
+            disable.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &mut token,
+        ) == 0
+        {
+            return Err(last_error("CreateRestrictedToken"));
         }
         let token = OwnedHandle(token);
-        set_low_integrity(token.0)?;
+        drop(authenticated);
         set_default_dacl(token.0, &super::default_dacl_sddl(&user, run_sid))?;
         Ok(token)
     }
-}
-
-/// Low Mandatory Level, S-1-16-4096.
-const LOW_INTEGRITY: &str = "S-1-16-4096";
-/// `SE_GROUP_INTEGRITY`, spelled numerically (its constant is in a feature this crate does not enable).
-const GROUP_INTEGRITY: u32 = 0x20;
-
-/// Lower `token` to Low integrity: a process on it may not write any object labelled higher, and an unlabelled one is
-/// Medium. A process may lower its own token's copy without any privilege.
-fn set_low_integrity(token: HANDLE) -> Result<(), String> {
-    let low = sid(LOW_INTEGRITY)?;
-    let label = TOKEN_MANDATORY_LABEL {
-        Label: SID_AND_ATTRIBUTES {
-            Sid: low.0,
-            Attributes: GROUP_INTEGRITY,
-        },
-    };
-    // SAFETY: `label` and the SID it points to outlive the call; the size covers the struct and the SID.
-    let ok = unsafe {
-        SetTokenInformation(
-            token,
-            TokenIntegrityLevel,
-            std::ptr::from_ref(&label).cast(),
-            std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(low.0),
-        )
-    };
-    if ok == 0 {
-        return Err(last_error("SetTokenInformation(TokenIntegrityLevel)"));
-    }
-    Ok(())
 }
 
 /// A self-relative security descriptor from its SDDL, owned.

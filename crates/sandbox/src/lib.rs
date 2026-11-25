@@ -580,8 +580,7 @@ impl Sandbox {
         // Network allowed (so `offline` is here only for its pool): this run takes a free pool account of its own,
         // its lock held by the lease, granted per run like the msys account (no kept ACE, no shared grant).
         let pool_run = self.policy.network.mode == NetMode::Allow && offline.is_some();
-        // A pool run's kept roots (`--keep-w`) are granted and labelled once and kept, after the lease; the rest are
-        // this run's.
+        // A pool run's kept roots (`--keep-w`) are granted once and kept, after the lease; the rest are this run's.
         let kept = if pool_run { self.policy.resolved_kept_roots(cwd)? } else { Vec::new() };
         let mut grant: Vec<PathBuf> = roots.iter().filter(|r| !kept.contains(r)).cloned().collect();
         if self.policy.fs.mode == FsMode::Off {
@@ -597,12 +596,8 @@ impl Sandbox {
             Some(ready) => Some(windows::acl::take_pool_account(&ready.pool)?),
             None => None,
         };
-        // The account this run took, and every pool account: the others are denied this run's folders (`windows::label`).
+        // The account this run took: its kept roots are granted to it.
         let pool_sid = pool.as_ref().map(|(_, _, sid)| sid.clone()).unwrap_or_default();
-        let pool_sids: Vec<String> = offline
-            .as_ref()
-            .map(|ready| ready.pool.iter().map(|(_, sid)| sid.clone()).collect())
-            .unwrap_or_default();
         let account = offline.as_ref().map(|ready| {
             let mut reads = windows::offline_reads(
                 &granted,
@@ -662,19 +657,13 @@ impl Sandbox {
         let pool_account = pool.map(|(_, name, _)| name);
         let msys = account.as_ref().is_some_and(|a| a.per_run);
         match windows::acl::Lease::acquire(&grant, &temp.path, account) {
-            // A run-pool command runs at Low integrity (`windows::token::plain`): the folders it is granted, and only
-            // those, are labelled Low for the run, so it can write nowhere else whatever a folder grants, and every
-            // other pool account is denied writing them while it runs, so two runs never write each other's folders
-            // (the owner, 2026-11-25). Never best effort: a run whose folders cannot be prepared is refused.
-            Ok(mut lease) if pool_account.is_some() => {
-                let labels = windows::label::LabelLease::acquire(&granted, &pool_sid, &pool_sids)
-                    .map_err(|e| format!("the run's folders could not be prepared for it, so it was not run: {e}"))?;
-                lease.hold_labels(labels);
-                // The kept roots: granted to this account and labelled Low once, then only checked (no walk).
+            // A run-pool run's kept roots: granted to its account once and kept, then only checked (no walk). Never
+            // best effort: a run whose kept folder cannot be granted is refused.
+            Ok(lease) if pool_account.is_some() => {
                 for root in &kept {
-                    windows::acl::keep_pool_write(root, &pool_sid)
-                        .and_then(|()| windows::label::keep_low(root))
-                        .map_err(|e| format!("the kept folder {} could not be prepared, so the run was not run: {e}", root.display()))?;
+                    windows::acl::keep_pool_write(root, &pool_sid).map_err(|e| {
+                        format!("the kept folder {} could not be prepared, so the run was not run: {e}", root.display())
+                    })?;
                 }
                 Ok((Some(lease), pool_account))
             }
