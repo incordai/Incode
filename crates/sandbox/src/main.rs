@@ -78,6 +78,10 @@ POLICY (a file, then flags on top of it):
         --set-env <K=V>      set a variable (repeatable)
         --keep-agent-session keep CLAUDECODE / CLAUDE_CODE_SESSION* (stripped by default)
         --keep-git-redirects keep GIT_DIR / GIT_WORK_TREE / ... (stripped by default)
+        --pass-credential <TARGET>
+                             Windows, a run-pool run: copy your own Credential Manager
+                             entry TARGET into the run account's logon session for this
+                             run alone (a tool's sign-in; repeatable)
         --no-protect-git     let the command change .git/hooks and .git/config (by default
                              they are put back after the run: a planted hook would run,
                              unsandboxed, the next time anyone uses git there)
@@ -695,6 +699,7 @@ fn takes_value(arg: &str) -> bool {
             | "--pass-env"
             | "--unset-env"
             | "--set-env"
+            | "--pass-credential"
             | "--wall"
             | "--cpu"
             | "--mem"
@@ -785,6 +790,7 @@ fn apply_env_flag(policy: &mut Policy, flag: &str, v: &str) -> Result<bool, Stri
         }
         "--keep-agent-session" => policy.env.strip_agent_session = false,
         "--keep-git-redirects" => policy.env.strip_git_redirects = false,
+        "--pass-credential" => policy.env.pass_credentials.push(v.to_string()),
         _ => return Ok(false),
     }
     Ok(true)

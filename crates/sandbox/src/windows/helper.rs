@@ -216,6 +216,13 @@ fn inner(spec: &EnterSpec, program: &OsString, args: &[OsString]) -> Result<i32,
     // keeps what it was given; the command does not exist until `start`.
     let token = token_for(spec)?;
     let (application, mut line) = command_for(program, args)?;
+    // A run-pool run: the user's credentials it was given are written into this logon session (the command's too,
+    // its token being a copy of this one) for the run alone; they end with the logon (`super::cred`).
+    if spec.pool_account.is_some() {
+        for copied in &spec.inner_credentials {
+            super::cred::write_for_session(copied).map_err(|e| sandbox(format!("{e}; the command was not run")))?;
+        }
+    }
     // The command runs as this same account: keep it from opening this
     // (unrestricted) process to write into it.
     if let Err(e) = harden_own_process() {
@@ -448,6 +455,14 @@ fn launch_offline(
     inner_spec.offline = Offline::Inner;
     inner_spec.parent_pid = None;
     inner_spec.offline_record = None;
+    // A run-pool run: this helper is still the user, so it reads the user's own credentials the run names
+    // (`super::cred`); they travel to the second helper in INNER_ENV only, never on a command line. A run as another
+    // account (the offline or msys one) gets none: it was never asked for, and only pool runs carry names.
+    inner_spec.inner_credentials = if spec.pool_account.is_some() {
+        spec.pass_credentials.iter().map(|t| super::cred::read(t)).collect::<Result<_, _>>().map_err(sandbox)?
+    } else {
+        Vec::new()
+    };
     let launch = InnerLaunch {
         spec: inner_spec,
         program: text(program)?,

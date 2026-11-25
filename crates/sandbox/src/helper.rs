@@ -309,6 +309,9 @@ mod tests {
             offline_record: None,
             msys: None,
             pool_account: None,
+            pass_credentials: Vec::new(),
+            #[cfg(windows)]
+            inner_credentials: Vec::new(),
         };
         serde_json::to_string(&spec).expect("encodes")
     }

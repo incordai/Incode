@@ -130,6 +130,8 @@ use crate::Status;
 #[cfg(windows)]
 pub(crate) mod acl;
 #[cfg(windows)]
+pub(crate) mod cred;
+#[cfg(windows)]
 mod helper;
 pub mod offline;
 #[cfg(windows)]

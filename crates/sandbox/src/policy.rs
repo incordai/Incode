@@ -207,6 +207,11 @@ pub struct Env {
     pub strip_loader_injection: bool,
     /// Set last, so they win over everything above.
     pub set: BTreeMap<String, String>,
+    /// Windows, a run-pool run (`windows::offline::PoolAccount`): the user's own generic credentials (Credential
+    /// Manager targets) the command needs, copied into the run account's logon session for this run alone, where
+    /// they end with it. A tool that keeps its sign-in there could not use it as another account otherwise (the
+    /// owner, 2026-11-25). Ignored elsewhere and in a run as the caller, who has them already.
+    pub pass_credentials: Vec<String>,
 }
 
 impl Default for Env {
@@ -219,6 +224,7 @@ impl Default for Env {
             strip_git_redirects: true,
             strip_loader_injection: true,
             set: BTreeMap::new(),
+            pass_credentials: Vec::new(),
         }
     }
 }

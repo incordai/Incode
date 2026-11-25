@@ -128,6 +128,16 @@ pub struct EnterSpec {
     /// normal token (`windows::offline::PoolAccount`). The helper accepts it only when the setup record names it.
     #[serde(default)]
     pub pool_account: Option<String>,
+    /// Windows, a run-pool run: the user's generic credentials (targets only, never values) the first helper copies
+    /// into the run account's logon session (`policy::Env::pass_credentials`, `windows::cred`).
+    #[serde(default)]
+    pub pass_credentials: Vec<String>,
+    /// Windows, the second helper's spec only: the copies the first helper read of `pass_credentials`, written into
+    /// this logon session before the command starts (`windows::cred`). Set by the first helper in the spec that
+    /// travels in [`INNER_ENV`] (never on a command line); always empty in a spec passed as an argument.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inner_credentials: Vec<windows::cred::Copied>,
 }
 
 /// Who a run's command runs as, for its [`EnterSpec`]: the run's private SID
@@ -484,7 +494,15 @@ impl Sandbox {
             offline: identity.offline,
             offline_record: identity.offline_record,
             msys: identity.msys,
+            // Only a run as another account needs the user's credentials copied; a run as the user has them.
+            pass_credentials: if identity.pool_account.is_some() {
+                self.policy.env.pass_credentials.clone()
+            } else {
+                Vec::new()
+            },
             pool_account: identity.pool_account,
+            #[cfg(windows)]
+            inner_credentials: Vec::new(),
         };
         let spec_json = serde_json::to_string(&spec).map_err(|e| e.to_string())?;
 
@@ -1032,7 +1050,8 @@ fn private_caches(temp: &Path) -> Vec<(String, String)> {
     vec![
         ("npm_config_cache".into(), at("npm")),
         ("YARN_CACHE_FOLDER".into(), at("yarn")),
-        ("npm_config_store_dir".into(), at("pnpm-store")),
+        // pnpm's own prefix: npm reads every npm_config_* and warned about this one ("Unknown env config store-dir").
+        ("pnpm_config_store_dir".into(), at("pnpm-store")),
         ("PIP_CACHE_DIR".into(), at("pip")),
         ("CARGO_HOME".into(), at("cargo")),
         ("GOCACHE".into(), at("go-build")),
@@ -1122,7 +1141,7 @@ mod tests {
     fn a_confined_runs_caches_are_its_own() {
         let temp = Path::new("/tmp/insbx-run-1");
         let caches = private_caches(temp);
-        for name in ["npm_config_cache", "YARN_CACHE_FOLDER", "npm_config_store_dir", "PIP_CACHE_DIR", "CARGO_HOME", "GOCACHE", "GOMODCACHE"] {
+        for name in ["npm_config_cache", "YARN_CACHE_FOLDER", "pnpm_config_store_dir", "PIP_CACHE_DIR", "CARGO_HOME", "GOCACHE", "GOMODCACHE"] {
             let (_, value) = caches.iter().find(|(k, _)| k == name).unwrap_or_else(|| panic!("{name} is set"));
             assert!(Path::new(value).starts_with(temp.join("cache")), "{name} = {value}");
         }
@@ -1151,6 +1170,9 @@ mod tests {
             offline_record: Some(PathBuf::from(r"C:\ProgramData\insbx\offline.conf")),
             msys: None,
             pool_account: None,
+            pass_credentials: Vec::new(),
+            #[cfg(windows)]
+            inner_credentials: Vec::new(),
         }
     }
 
