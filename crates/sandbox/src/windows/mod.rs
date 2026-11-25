@@ -592,6 +592,48 @@ pub fn user_git_config_files() -> Vec<PathBuf> {
     out
 }
 
+/// The user's own tool folders, for a run-pool run's kept reads (lib.rs `windows_lease`, `acl::OfflineGrant::tools`):
+/// each folder of `path` (the PATH the command gets) that lies inside `profile`, such as npm's
+/// `AppData\Roaming\npm` and `.cargo\bin`, and, when `.cargo\bin` is one, rustup's toolchains (`rustup_home`, else
+/// `~\.rustup`), which its cargo and rustc proxies run. A pool account cannot read the profile at all, so without these
+/// an agent's `npm test` fails at once (measured 2026-11-25: EPERM on `AppData`). Folders that exist, each once, never
+/// the profile itself; nothing outside it (a folder outside the profile is readable by `Users` or not the run's).
+#[must_use]
+pub fn user_tool_dirs(
+    path: Option<&std::ffi::OsStr>,
+    profile: Option<&Path>,
+    rustup_home: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let Some(profile) = profile else {
+        return Vec::new();
+    };
+    let home = path_key(&profile.to_string_lossy()).trim_end_matches('\\').to_lowercase();
+    let inside = |dir: &Path| {
+        let key = path_key(&dir.to_string_lossy()).trim_end_matches('\\').to_lowercase();
+        key.starts_with(&format!("{home}\\"))
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |dir: PathBuf| {
+        let key = path_key(&dir.to_string_lossy()).trim_end_matches('\\').to_lowercase();
+        if dir.is_dir() && inside(&dir) && !out.iter().any(|d| path_key(&d.to_string_lossy()).trim_end_matches('\\').to_lowercase() == key) {
+            out.push(dir);
+        }
+    };
+    let dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    let cargo_bin = profile.join(".cargo").join("bin");
+    let mut rustup = false;
+    for dir in dirs {
+        if path_key(&dir.to_string_lossy()).trim_end_matches('\\').eq_ignore_ascii_case(path_key(&cargo_bin.to_string_lossy()).trim_end_matches('\\')) {
+            rustup = true;
+        }
+        add(dir);
+    }
+    if rustup {
+        add(rustup_home.unwrap_or_else(|| profile.join(".rustup")));
+    }
+    out
+}
+
 /// What the offline account must also be able to read for a run whose
 /// roots (writable roots, temp directory) are `roots`: the folder the
 /// command starts in, the helper program it is started through, and the
@@ -947,6 +989,38 @@ pub fn start_once_seclogon_is_up<T>(
 mod tests {
     use super::*;
     use crate::policy::Limits;
+
+    /// A pool run reads the PATH's folders inside the profile (and rustup's toolchains with `.cargo\bin`), each once,
+    /// never the profile itself or anything outside it, and only folders that exist.
+    #[test]
+    fn the_users_tool_folders_are_the_paths_folders_inside_the_profile() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let profile = std::env::temp_dir().join(format!("insbx-tools-{}-{stamp}", std::process::id()));
+        let npm = profile.join("AppData").join("Roaming").join("npm");
+        let cargo_bin = profile.join(".cargo").join("bin");
+        let rustup = profile.join(".rustup");
+        for dir in [&npm, &cargo_bin, &rustup] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let outside = std::env::temp_dir();
+        let missing = profile.join("gone");
+        let path = std::env::join_paths([
+            npm.clone(),
+            PathBuf::from(npm.to_string_lossy().to_uppercase()),
+            profile.clone(),
+            outside,
+            missing,
+            cargo_bin.clone(),
+        ])
+        .expect("PATH");
+        let tools = user_tool_dirs(Some(&path), Some(&profile), None);
+        assert_eq!(tools, [npm.clone(), cargo_bin.clone(), rustup.clone()]);
+        // Without `.cargo\bin` on the PATH, rustup's folder is not read.
+        let path = std::env::join_paths([npm.clone()]).expect("PATH");
+        assert_eq!(user_tool_dirs(Some(&path), Some(&profile), None), [npm]);
+        assert!(user_tool_dirs(Some(&path), None, None).is_empty());
+        let _ = std::fs::remove_dir_all(&profile);
+    }
 
     /// **A START REFUSED WHILE SECLOGON WAS STILL STARTING IS MADE AGAIN**,
     /// a bounded number of times; any other refusal is reported at once.

@@ -158,6 +158,20 @@ fn two_runs_on_their_own_folders_each_deny_the_other() {
     assert!(current_denies(&a.0, &pool()).is_empty() && current_denies(&b.0, &pool()).is_empty());
 }
 
+/// Live: a kept folder is labelled Low once and stays so; a second call changes nothing.
+#[test]
+fn a_kept_folder_is_labelled_once_and_stays_low() {
+    let folder = Scratch::new("kept");
+    keep_low(&folder.0).expect("first");
+    assert!(is_low_inheritable(&label_sddl(&folder.0).expect("label")));
+    keep_low(&folder.0).expect("again");
+    assert!(is_low_inheritable(&label_sddl(&folder.0).expect("label")));
+    assert!(
+        current_denies(&folder.0, &pool()).is_empty(),
+        "a kept folder denies no run"
+    );
+}
+
 /// Live: a run that died with its folder labelled is found dead by the next run's sweep, which puts the label back.
 #[test]
 fn a_crashed_runs_label_is_put_back_by_the_next_sweep() {

@@ -576,6 +576,21 @@ fn set_label(path: &Path, sddl: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Label a KEPT writable root (`--keep-w`: an agent's own state folder) Low once and leave it so: no record, no holder,
+/// no deny entries (every pool run of that agent shares it by design), and a later run only reads its label instead of
+/// walking a large tree (agy's 30,000 files cost 40 s a run, measured 2026-11-25). Called by
+/// `crate::Sandbox::windows_lease` with `super::acl::keep_pool_write`.
+///
+/// # Errors
+/// When its label cannot be read or set.
+pub(crate) fn keep_low(path: &Path) -> Result<(), String> {
+    let _lock = Lock::take()?;
+    if is_low_inheritable(&label_sddl(path)?) {
+        return Ok(());
+    }
+    set_label(path, LOW_LABEL)
+}
+
 /// Where label records are kept.
 fn labels_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")

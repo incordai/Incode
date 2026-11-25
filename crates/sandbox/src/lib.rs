@@ -398,7 +398,11 @@ impl Sandbox {
                 gaps.join("\n  ")
             ));
         }
-        let roots = self.policy.resolved_roots(cwd)?;
+        // The kept roots (`--keep-w`) are writable roots like the others everywhere; only a Windows pool run treats
+        // them apart (`windows_lease`).
+        let kept_roots = self.policy.resolved_kept_roots(cwd)?;
+        let mut roots = self.policy.resolved_roots(cwd)?;
+        roots.extend(kept_roots.iter().cloned());
         let (deny_read, block_interop) = self.hidden_paths(cwd, &roots)?;
         let protected = (self.policy.fs.mode == FsMode::WorkspaceWrite
             && self.policy.fs.protect_git)
@@ -573,7 +577,13 @@ impl Sandbox {
             return Ok((None, None));
         }
         let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let mut grant = roots.to_vec();
+        // Network allowed (so `offline` is here only for its pool): this run takes a free pool account of its own,
+        // its lock held by the lease, granted per run like the msys account (no kept ACE, no shared grant).
+        let pool_run = self.policy.network.mode == NetMode::Allow && offline.is_some();
+        // A pool run's kept roots (`--keep-w`) are granted and labelled once and kept, after the lease; the rest are
+        // this run's.
+        let kept = if pool_run { self.policy.resolved_kept_roots(cwd)? } else { Vec::new() };
+        let mut grant: Vec<PathBuf> = roots.iter().filter(|r| !kept.contains(r)).cloned().collect();
         if self.policy.fs.mode == FsMode::Off {
             // Not confined, but another account: give it the folder it was
             // started in, so it can work there at all.
@@ -583,9 +593,6 @@ impl Sandbox {
         // already gives it.
         let mut granted = grant.clone();
         granted.push(temp.path.clone());
-        // Network allowed (so `offline` is here only for its pool): this run takes a free pool account of its own,
-        // its lock held by the lease, granted per run like the msys account (no kept ACE, no shared grant).
-        let pool_run = self.policy.network.mode == NetMode::Allow && offline.is_some();
         let pool = match offline.as_ref().filter(|_| pool_run) {
             Some(ready) => Some(windows::acl::take_pool_account(&ready.pool)?),
             None => None,
@@ -608,10 +615,23 @@ impl Sandbox {
             if pool.is_some() {
                 reads.extend(windows::user_git_config_files());
             }
+            // A pool run also reads the user's own tools (npm, cargo...), kept; each tool folder's parents are listed
+            // for the run so a tool can find its own path (node resolves every folder above it).
+            let tools = if pool.is_some() {
+                let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+                windows::user_tool_dirs(
+                    std::env::var_os("PATH").as_deref(),
+                    profile.as_deref(),
+                    std::env::var_os("RUSTUP_HOME").map(PathBuf::from),
+                )
+            } else {
+                Vec::new()
+            };
             // An msys run uses the msys account, granted for this run alone
             // (`per_run`), and needs no parent listed: Git Bash does not
             // look the current folder up in its parent.
             let msys = self.policy.fs.msys && pool.is_none();
+            let profiles = windows::profiles_dir();
             windows::acl::OfflineGrant {
                 user: match &pool {
                     Some((_, _, sid)) => sid.clone(),
@@ -623,13 +643,17 @@ impl Sandbox {
                 parents: if msys {
                     Vec::new()
                 } else {
-                    windows::offline_parents(
-                        &granted,
-                        &reads,
-                        &real(cwd),
-                        windows::profiles_dir().as_deref(),
-                    )
+                    let mut parents = windows::offline_parents(&granted, &reads, &real(cwd), profiles.as_deref());
+                    for tool in &tools {
+                        for parent in windows::offline_parents(&granted, &tools, tool, profiles.as_deref()) {
+                            if !windows::is_listed(&parent, &parents) {
+                                parents.push(parent);
+                            }
+                        }
+                    }
+                    parents
                 },
+                tools,
                 reads,
                 per_run: msys || pool.is_some(),
                 held: pool.as_ref().map(|(lock, _, _)| lock.clone()),
@@ -646,6 +670,12 @@ impl Sandbox {
                 let labels = windows::label::LabelLease::acquire(&granted, &pool_sid, &pool_sids)
                     .map_err(|e| format!("the run's folders could not be prepared for it, so it was not run: {e}"))?;
                 lease.hold_labels(labels);
+                // The kept roots: granted to this account and labelled Low once, then only checked (no walk).
+                for root in &kept {
+                    windows::acl::keep_pool_write(root, &pool_sid)
+                        .and_then(|()| windows::label::keep_low(root))
+                        .map_err(|e| format!("the kept folder {} could not be prepared, so the run was not run: {e}", root.display()))?;
+                }
                 Ok((Some(lease), pool_account))
             }
             Ok(lease) => Ok((Some(lease), pool_account)),

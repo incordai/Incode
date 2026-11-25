@@ -83,12 +83,19 @@ pub struct Fs {
     /// honoured natively (strict mode refuses the run). Ignored on Linux and
     /// macOS, whose sandboxes have no such limit. Off by default.
     pub msys: bool,
+    /// Writable roots KEPT across runs (`--keep-w`): an agent's own state folder, such as agy's
+    /// `~/.gemini/antigravity-cli`, which every run of that agent writes and which is too large to grant and label
+    /// per run (30,000 files took 40 s a run, measured 2026-11-25). Native Windows with a run pool: granted to the pool
+    /// account and labelled Low once and kept, so ANY pool run may write them; never a project folder. Elsewhere they
+    /// are ordinary writable roots.
+    pub keep_write: Vec<PathBuf>,
 }
 
 impl Default for Fs {
     fn default() -> Self {
         Self {
             mode: FsMode::Off,
+            keep_write: Vec::new(),
             write: Vec::new(),
             deny_read: Vec::new(),
             protect_git: true,
@@ -266,6 +273,7 @@ impl Policy {
                 protect_git: true,
                 block_wsl_interop: true,
                 msys: false,
+                keep_write: Vec::new(),
             },
             ..Self::default()
         }
@@ -301,11 +309,22 @@ impl Policy {
     /// # Errors
     /// When a root does not exist.
     pub fn resolved_roots(&self, cwd: &Path) -> Result<Vec<PathBuf>, String> {
-        if self.fs.mode != FsMode::WorkspaceWrite {
+        Self::resolve(&self.fs.write, self.fs.mode, cwd)
+    }
+
+    /// The kept writable roots (`keep_write`), resolved like [`Self::resolved_roots`].
+    ///
+    /// # Errors
+    /// When a root does not exist.
+    pub fn resolved_kept_roots(&self, cwd: &Path) -> Result<Vec<PathBuf>, String> {
+        Self::resolve(&self.fs.keep_write, self.fs.mode, cwd)
+    }
+
+    fn resolve(write: &[PathBuf], mode: FsMode, cwd: &Path) -> Result<Vec<PathBuf>, String> {
+        if mode != FsMode::WorkspaceWrite {
             return Ok(Vec::new());
         }
-        self.fs
-            .write
+        write
             .iter()
             .map(|root| {
                 let joined = absolute(root, cwd);

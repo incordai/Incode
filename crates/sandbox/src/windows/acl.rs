@@ -248,6 +248,11 @@ pub(crate) struct OfflineGrant {
     /// Folders it may only list, by an ACE on the folder alone: the current
     /// folder's parent ([`super::offline_parents`]).
     pub parents: Vec<PathBuf>,
+    /// A run-pool account: the user's own tool folders ([`super::user_tool_dirs`]: the PATH's folders inside the
+    /// profile, npm's among them), granted for READING and KEPT, so the user's tools start in every run (the owner,
+    /// 2026-11-25: "how will agents test if they can't") and a large toolchain is walked once per account, not per run.
+    /// Reading only: a Low process writes nothing it was not labelled (`super::label`).
+    pub tools: Vec<PathBuf>,
     /// A run-pool account's lock, already taken by [`take_pool_account`] (which chose the account): held by the lease
     /// for its whole life instead of the msys lock. A pool run is `per_run` too, and runs with the account's own token,
     /// so it is also granted its private temp directory (the run's SID is in no token).
@@ -290,11 +295,18 @@ impl OfflineGrant {
             .into_iter()
             .filter(|p| p.is_dir() && may_change_acl(p))
             .collect();
+        // A tool folder is the user's own (inside the profile, not the profile itself): one that is not is left out.
+        let tools = self
+            .tools
+            .into_iter()
+            .filter(|t| t.is_dir() && may_change_acl(t) && refuse_broad(&t.to_string_lossy(), profile).is_ok())
+            .collect();
         Ok(Self {
             user: self.user,
             per_run: self.per_run,
             reads,
             parents,
+            tools,
             held: self.held,
         })
     }
@@ -460,9 +472,9 @@ impl Lease {
             .map(|o| o.grantable(profile.as_deref()))
             .transpose()?;
         let msys = offline.as_ref().is_some_and(|o| o.per_run);
-        let (user, reads, parents, held) = match offline {
-            Some(o) => (Some(o.user), o.reads, o.parents, o.held),
-            None => (None, Vec::new(), Vec::new(), None),
+        let (user, reads, parents, tools, held) = match offline {
+            Some(o) => (Some(o.user), o.reads, o.parents, o.tools, o.held),
+            None => (None, Vec::new(), Vec::new(), Vec::new(), None),
         };
         // A run-pool account: its own token, so its private temp directory is granted to it per run as well.
         let pool = held.is_some();
@@ -547,6 +559,13 @@ impl Lease {
             }
             lease.grant_reads(&reads, &user)?;
             lease.grant_parents(&parents, &user);
+            // The user's tools: kept, and never a reason to refuse the run (a tool it cannot read fails to start, and
+            // says so, where the user can see it).
+            for tool in &tools {
+                if let Err(e) = keep_read(tool, &user) {
+                    eprintln!("insbx: the run may not be able to start tools in {}: {e}", tool.display());
+                }
+            }
         }
         Ok(lease)
     }
@@ -1085,6 +1104,25 @@ fn keep_root(root: &Path, user: Option<&str>, msys: bool) -> Result<(String, boo
 /// Make sure the offline account `user` may read the folder `dir` (the
 /// current folder of a network-deny run), kept like a root's grant: made
 /// once, checked by one ACL read after that.
+/// A run-pool account's KEPT writable root (`--keep-w`: an agent's own state folder): `Modify` for `user`, with the
+/// user's own ACL rights beneath it ([`keep_acl_rights`]), granted once and kept, so a later run only reads the ACL.
+/// Its Low label is kept the same way (`super::label::keep_low`). Called by `crate::Sandbox::windows_lease`.
+///
+/// # Errors
+/// When the grant cannot be made (it is taken off again, so a later run tries again).
+pub(crate) fn keep_pool_write(dir: &Path, user: &str) -> Result<(), String> {
+    let _lock = AclLock::take()?;
+    keep_acl_rights(dir)?;
+    if !passes_down(dir, user, MODIFY)? {
+        if let Err(e) = grant_account(dir, user, MODIFY) {
+            let _ = change(dir, user, Change::Revoke);
+            return Err(e);
+        }
+    }
+    remember_kept(dir);
+    Ok(())
+}
+
 fn keep_read(dir: &Path, user: &str) -> Result<(), String> {
     let _lock = AclLock::take()?;
     if !passes_down(dir, user, READ_EXECUTE)? {
@@ -2695,6 +2733,7 @@ mod tests {
                 per_run: true,
                 reads: Vec::new(),
                 parents: Vec::new(),
+                tools: Vec::new(),
                 held: None,
             }),
         )
@@ -2752,7 +2791,14 @@ mod tests {
         let lease = Lease::acquire(
             std::slice::from_ref(&root),
             &temp,
-            Some(OfflineGrant { user: sid, per_run: true, reads: Vec::new(), parents: Vec::new(), held: Some(lock) }),
+            Some(OfflineGrant {
+                user: sid,
+                per_run: true,
+                reads: Vec::new(),
+                parents: Vec::new(),
+                tools: Vec::new(),
+                held: Some(lock),
+            }),
         )
         .expect("a pool lease");
         for path in [&root, &temp] {
@@ -3213,6 +3259,7 @@ mod tests {
                 per_run: true,
                 reads: Vec::new(),
                 parents: Vec::new(),
+                tools: Vec::new(),
                 held: None,
             }),
         )

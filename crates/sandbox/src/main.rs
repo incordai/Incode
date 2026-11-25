@@ -61,6 +61,8 @@ POLICY (a file, then flags on top of it):
     -p, --policy <FILE>      TOML (or .json) policy file
         --fs <MODE>          off | read-only | workspace-write
     -w, --write <DIR>        writable root (implies --fs workspace-write; repeatable)
+    --keep-w <DIR>           writable root kept across runs: an agent's own state folder (Windows run pool:
+                             granted and labelled once, any pool run may write it; never a project folder)
         --deny-read <PATH>   hide this path entirely, reads included (repeatable)
         --msys               Windows, with --net deny or proxy: run as the account insbx-msys
                              so Git Bash (msys) works. Costs per-run grants (each root is
@@ -692,6 +694,7 @@ fn takes_value(arg: &str) -> bool {
             | "--fs"
             | "-w"
             | "--write"
+            | "--keep-w"
             | "--deny-read"
             | "--net"
             | "--allow-host"
@@ -734,6 +737,10 @@ fn apply_fs_flag(policy: &mut Policy, flag: &str, v: &str) -> Result<bool, Strin
         "-w" | "--write" => {
             policy.fs.mode = FsMode::WorkspaceWrite;
             policy.fs.write.push(PathBuf::from(v));
+        }
+        "--keep-w" => {
+            policy.fs.mode = FsMode::WorkspaceWrite;
+            policy.fs.keep_write.push(PathBuf::from(v));
         }
         "--deny-read" => {
             if policy.fs.mode == FsMode::Off {
