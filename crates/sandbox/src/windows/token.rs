@@ -9,7 +9,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW,
 };
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, GetSecurityDescriptorDacl, GetTokenInformation, SetTokenInformation,
+    CreateRestrictedToken, DuplicateTokenEx, GetSecurityDescriptorDacl, GetTokenInformation,
+    SecurityImpersonation, SetTokenInformation, TokenPrimary,
     TokenDefaultDacl, TokenElevation, TokenLogonSid, TokenUser, ACL, DISABLE_MAX_PRIVILEGE,
     SID_AND_ATTRIBUTES, TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT, TOKEN_DEFAULT_DACL,
     TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
@@ -139,6 +140,31 @@ pub(crate) fn restricted(
         let token = OwnedHandle(token);
         drop(restricting);
         drop((private, roots, trusted, everyone, logon));
+        set_default_dacl(token.0, &super::default_dacl_sddl(&user, run_sid))?;
+        Ok(token)
+    }
+}
+
+/// A run-pool run's token (`offline::PoolAccount`): a primary copy of this process's own token (the second helper's,
+/// so the pool account's), NOT restricted, with a default DACL of its own that lets the command open its own process
+/// and token ([`super::default_dacl_sddl`], for the account and the run's SID). Made before the helper locks itself
+/// (`helper.rs` `inner`, `harden_own_process`): a command started on the helper's own token after that inherits the
+/// locked default DACL and may not query its own token (measured 2026-11-25: Windows `whoami` "Access is denied",
+/// Git Bash "couldn't create signal pipe", node crashing, schannel "SEC_E_SECPKG_NOT_FOUND").
+pub(crate) fn plain(run_sid: &str) -> Result<OwnedHandle, String> {
+    // SAFETY: Win32 handle work; each call is checked and every handle this owns is closed.
+    unsafe {
+        let mut base: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL, &mut base) == 0 {
+            return Err(last_error("OpenProcessToken"));
+        }
+        let base = OwnedHandle(base);
+        let user = token_user_sid(base.0)?;
+        let mut token: HANDLE = std::ptr::null_mut();
+        if DuplicateTokenEx(base.0, TOKEN_ALL, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut token) == 0 {
+            return Err(last_error("DuplicateTokenEx"));
+        }
+        let token = OwnedHandle(token);
         set_default_dacl(token.0, &super::default_dacl_sddl(&user, run_sid))?;
         Ok(token)
     }

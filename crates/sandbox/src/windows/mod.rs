@@ -569,6 +569,24 @@ pub fn fold_nested(roots: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// The user's own git config files that exist (`~/.gitconfig`, and `config`, `ignore` and `attributes` under
+/// `~/.config/git`, or `$XDG_CONFIG_HOME/git`), for a run-pool run's reads (lib.rs `windows_lease`): the run account
+/// commits as the user, and git stops ("unknown error occurred while reading the configuration files") on a global
+/// config it may not read (measured as `insbx-run-1`, 2026-11-25). Files only, granted for the run alone.
+#[must_use]
+pub fn user_git_config_files() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        out.push(home.join(".gitconfig"));
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+        for name in ["config", "ignore", "attributes"] {
+            out.push(xdg.join("git").join(name));
+        }
+    }
+    out.retain(|p| p.is_file());
+    out
+}
+
 /// What the offline account must also be able to read for a run whose
 /// roots (writable roots, temp directory) are `roots`: the folder the
 /// command starts in, the helper program it is started through, and the

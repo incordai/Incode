@@ -447,7 +447,17 @@ impl Sandbox {
         #[cfg(not(windows))]
         let proxy_ports: Option<(u16, u16)> = None;
         let proxy = self.start_proxy(proxy_ports)?;
-        let environment = self.environment(&temp, proxy.as_ref(), block_interop);
+        #[allow(unused_mut)]
+        let mut environment = self.environment(&temp, proxy.as_ref(), block_interop);
+        // A run-pool run is another account than the repository's owner: git refuses such a repository ("dubious
+        // ownership") unless it is a safe.directory, which git takes from command-line config, and the
+        // GIT_CONFIG_COUNT variables are that (measured as insbx-run-1, 2026-11-25). Only this run's roots and folder.
+        #[cfg(windows)]
+        if pool_account.is_some() {
+            let mut dirs: Vec<PathBuf> = roots.clone();
+            dirs.push(cwd.to_path_buf());
+            git_safe_directories(&mut environment, &dirs);
+        }
         // Windows: who the command runs as. Elsewhere the caller, always.
         #[cfg(windows)]
         let identity = RunIdentity::of(lease.as_ref(), offline.as_ref(), self.policy.fs.msys, pool_account);
@@ -571,12 +581,17 @@ impl Sandbox {
             None => None,
         };
         let account = offline.as_ref().map(|ready| {
-            let reads = windows::offline_reads(
+            let mut reads = windows::offline_reads(
                 &granted,
                 &real(cwd),
                 &real(helper),
                 program.map(real).as_deref(),
             );
+            // A pool run commits as the user: git reads the user's own config, which a run account may not read
+            // otherwise (and git stops on a global config it cannot read). Granted for this run alone.
+            if pool.is_some() {
+                reads.extend(windows::user_git_config_files());
+            }
             // An msys run uses the msys account, granted for this run alone
             // (`per_run`), and needs no parent listed: Git Bash does not
             // look the current folder up in its parent.
@@ -990,6 +1005,26 @@ fn kill(child: &mut Child, own_group: bool) {
     let _ = child.kill();
 }
 
+/// Add `safe.directory = <dir>` for each of `dirs` to `environment` as git command-line config (`GIT_CONFIG_COUNT`,
+/// `GIT_CONFIG_KEY_n`, `GIT_CONFIG_VALUE_n`), after any entries the environment already carries. Paths are written
+/// with forward slashes, as git compares them. For a run-pool run (`Sandbox::command`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn git_safe_directories(environment: &mut Vec<(OsString, OsString)>, dirs: &[PathBuf]) {
+    let get = |env: &Vec<(OsString, OsString)>, k: &str| {
+        env.iter().find(|(key, _)| key.eq_ignore_ascii_case(k)).map(|(_, v)| v.to_string_lossy().into_owned())
+    };
+    let mut n: usize = get(environment, "GIT_CONFIG_COUNT").and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+    for dir in dirs {
+        let value = dir.to_string_lossy().replace('\\', "/");
+        let value = value.strip_prefix("//?/").unwrap_or(&value).to_string();
+        environment.push((format!("GIT_CONFIG_KEY_{n}").into(), "safe.directory".into()));
+        environment.push((format!("GIT_CONFIG_VALUE_{n}").into(), value.into()));
+        n += 1;
+    }
+    environment.retain(|(k, _)| !k.eq_ignore_ascii_case("GIT_CONFIG_COUNT"));
+    environment.push(("GIT_CONFIG_COUNT".into(), n.to_string().into()));
+}
+
 /// The cache variables a confined run gets, each a folder of `temp` (the run's private temp directory), for
 /// `Sandbox::environment`: npm, Yarn, pnpm, pip, Cargo and Go. Each tool makes its folder when it first needs it.
 fn private_caches(temp: &Path) -> Vec<(String, String)> {
@@ -1060,6 +1095,26 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pool run's roots become git safe directories, after the caller's own command-line config entries, with forward
+    /// slashes; the count is set once.
+    #[test]
+    fn a_pool_runs_roots_are_git_safe_directories() {
+        let mut env: Vec<(OsString, OsString)> = vec![
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), "core.autocrlf".into()),
+            ("GIT_CONFIG_VALUE_0".into(), "false".into()),
+        ];
+        git_safe_directories(&mut env, &[PathBuf::from(r"C:\w\wt"), PathBuf::from(r"\\?\C:\w\main\.git")]);
+        let get = |k: &str| env.iter().filter(|(key, _)| key == k).map(|(_, v)| v.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(get("GIT_CONFIG_COUNT"), ["3"]);
+        assert_eq!(get("GIT_CONFIG_KEY_0"), ["core.autocrlf"]);
+        assert_eq!((get("GIT_CONFIG_KEY_1"), get("GIT_CONFIG_VALUE_1")), (vec!["safe.directory".into()], vec!["C:/w/wt".into()]));
+        assert_eq!(get("GIT_CONFIG_VALUE_2"), ["C:/w/main/.git"]);
+        let mut empty: Vec<(OsString, OsString)> = Vec::new();
+        git_safe_directories(&mut empty, &[PathBuf::from("/w")]);
+        assert_eq!(empty.iter().find(|(k, _)| k == "GIT_CONFIG_COUNT").map(|(_, v)| v.clone()), Some("1".into()));
+    }
 
     /// Every cache a confined run gets is a folder of its own private temp directory (the owner, 2026-11-25: never the
     /// user's shared caches).

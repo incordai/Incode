@@ -180,7 +180,16 @@ fn token_for(spec: &EnterSpec) -> Result<Option<OwnedHandle>, Failure> {
         if spec.offline != Offline::Inner {
             return Err(sandbox("a run-pool run must run as its pool account; the command was not run"));
         }
-        return Ok(None);
+        // A copy of that token with a default DACL of its own, made before this helper locks itself (`inner`): on
+        // the helper's own token the command could not query itself.
+        let sid = spec
+            .sid
+            .as_deref()
+            .filter(|s| is_session_sid(s))
+            .ok_or_else(|| sandbox("the helper was started without the run's SID"))?;
+        return super::token::plain(sid).map(Some).map_err(|e| {
+            sandbox(format!("the run-pool token could not be made, so the command was not run: {e}"))
+        });
     }
     match confining_token(spec) {
         Ok(t) => Ok(Some(t)),
