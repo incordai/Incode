@@ -292,9 +292,10 @@ pub fn msys_gap(fs: &Fs, net: NetMode) -> Option<Status> {
     })
 }
 
-/// What native Windows enforces of the filesystem policy.
+/// What native Windows enforces of the filesystem policy, given the network mode and the setup (with the network
+/// allowed and a run pool set up, a run is a pool account's: its own token, see `offline::PoolAccount`).
 #[must_use]
-pub fn fs_status(fs: &Fs) -> Status {
+pub fn fs_status(fs: &Fs, net: NetMode, setup: &Result<offline::Ready, String>) -> Status {
     if fs.mode == FsMode::Off {
         return Status::NotRequested;
     }
@@ -308,6 +309,15 @@ pub fn fs_status(fs: &Fs) -> Status {
         FsMode::ReadOnly => "writes only to the run's private temp directory",
         _ => "writes only beneath the writable roots and the run's private temp directory",
     };
+    if let Some(ready) = setup.as_ref().ok().filter(|r| net == NetMode::Allow && !r.pool.is_empty()) {
+        return Status::Enforced(format!(
+            "a run-pool account of its own ({} accounts, insbx-run-N), with its normal token so Windows TLS \
+             works: {writes}, each granted to that account for this run alone and taken back after it; it also \
+             may write where Users or Everyone may (as any standard account), and reads what Users may and what \
+             the run grants it; package caches are the run's own",
+            ready.pool.len()
+        ));
+    }
     let msys = if fs.msys {
         "; msys: the command runs as insbx-msys, granted per run (roots and reads walked and \
          taken back), one such run at a time, Git Bash works"
@@ -1406,20 +1416,33 @@ mod tests {
         );
         assert!(gap.is_gap());
         fs.mode = FsMode::WorkspaceWrite;
-        assert!(matches!(fs_status(&fs), Status::Enforced(s) if s.contains("insbx-msys")));
+        let none: Result<offline::Ready, String> = Err("not set up".into());
+        assert!(matches!(fs_status(&fs, NetMode::Deny, &none), Status::Enforced(s) if s.contains("insbx-msys")));
         fs.msys = false;
-        assert!(matches!(fs_status(&fs), Status::Enforced(s) if !s.contains("msys")));
+        assert!(matches!(fs_status(&fs, NetMode::Deny, &none), Status::Enforced(s) if !s.contains("msys")));
+        // With the network allowed and a run pool set up: the pool account's own token, and what it still may do.
+        let pooled = Ok(offline::Ready {
+            sid: "S-1-5-21-1-1009".into(),
+            msys_sid: "S-1-5-21-1-1010".into(),
+            proxy_ports: offline::DEFAULT_PROXY_PORTS,
+            record: PathBuf::from(r"C:\ProgramData\insbx\offline.conf"),
+            pool: vec![("insbx-run-1".into(), "S-1-5-21-1-1011".into())],
+        });
+        let s = fs_status(&fs, NetMode::Allow, &pooled);
+        assert!(matches!(&s, Status::Enforced(t) if t.contains("run-pool account") && t.contains("Users or Everyone")), "{s:?}");
+        assert!(matches!(fs_status(&fs, NetMode::Allow, &none), Status::Enforced(t) if t.contains("write-restricted token")));
+        assert!(matches!(fs_status(&fs, NetMode::Deny, &pooled), Status::Enforced(t) if t.contains("write-restricted token")));
     }
 
     #[test]
     fn statuses_say_what_windows_enforces() {
         let mut fs = Fs::default();
-        assert_eq!(fs_status(&fs), Status::NotRequested);
-        fs.mode = FsMode::WorkspaceWrite;
-        assert!(matches!(fs_status(&fs), Status::Enforced(s) if s.contains("write-restricted")));
-        fs.deny_read.push(PathBuf::from("secret"));
-        assert!(matches!(fs_status(&fs), Status::NotEnforced(s) if s.contains("deny_read")));
         let missing = Err("the offline account is not set up".to_string());
+        assert_eq!(fs_status(&fs, NetMode::Allow, &missing), Status::NotRequested);
+        fs.mode = FsMode::WorkspaceWrite;
+        assert!(matches!(fs_status(&fs, NetMode::Allow, &missing), Status::Enforced(s) if s.contains("write-restricted")));
+        fs.deny_read.push(PathBuf::from("secret"));
+        assert!(matches!(fs_status(&fs, NetMode::Allow, &missing), Status::NotEnforced(s) if s.contains("deny_read")));
         assert_eq!(net_status(NetMode::Allow, &missing), Status::NotRequested);
         assert!(net_status(NetMode::Deny, &missing).is_gap());
         assert!(net_status(NetMode::Proxy, &missing).is_gap());

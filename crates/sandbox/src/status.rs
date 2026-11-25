@@ -84,7 +84,7 @@ pub fn enforcement(policy: &Policy) -> Enforcement {
         None
     };
     Enforcement {
-        filesystem: msys_gap.unwrap_or_else(|| fs_status(&policy.fs)),
+        filesystem: msys_gap.unwrap_or_else(|| fs_status(&policy.fs, policy.network.mode)),
         network: net_status(policy.network.mode),
         limits: limits::status(&policy.limits),
         environment: Status::Enforced(environment_summary(&policy.env)),
@@ -110,7 +110,7 @@ fn environment_summary(e: &policy::Env) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn fs_status(fs: &policy::Fs) -> Status {
+fn fs_status(fs: &policy::Fs, _net: NetMode) -> Status {
     match linux::fs_status(fs.mode) {
         Status::Enforced(how) if wsl::detected() => Status::Enforced(format!(
             "{how}; WSL: starting Windows programs is blocked (interop interpreter and \
@@ -121,7 +121,7 @@ fn fs_status(fs: &policy::Fs) -> Status {
 }
 
 #[cfg(target_os = "macos")]
-fn fs_status(fs: &policy::Fs) -> Status {
+fn fs_status(fs: &policy::Fs, _net: NetMode) -> Status {
     match fs.mode {
         FsMode::Off => Status::NotRequested,
         _ if Path::new(seatbelt::SANDBOX_EXEC).exists() => {
@@ -132,12 +132,12 @@ fn fs_status(fs: &policy::Fs) -> Status {
 }
 
 #[cfg(windows)]
-fn fs_status(fs: &policy::Fs) -> Status {
-    windows::fs_status(fs)
+fn fs_status(fs: &policy::Fs, net: NetMode) -> Status {
+    windows::fs_status(fs, net, windows::setup::ready())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn fs_status(fs: &policy::Fs) -> Status {
+fn fs_status(fs: &policy::Fs, _net: NetMode) -> Status {
     match fs.mode {
         FsMode::Off => Status::NotRequested,
         _ => {
