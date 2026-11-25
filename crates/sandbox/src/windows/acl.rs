@@ -277,11 +277,15 @@ impl OfflineGrant {
         // Only what this process may re-ACL: anything else (an insbx.exe under
         // Program Files) is the system's, readable by `Users` already or not
         // this run's to open up. If it is not readable, starting the command
-        // says so.
+        // says so. A folder every user may already read (beneath it too) is
+        // not granted at all: the accounts are in `Users`, and granting it
+        // writes an entry onto every object beneath (measured 2026-11-26: a
+        // run started in a large project folder walked it for minutes and
+        // looked hung, per run for a pool run).
         let reads = self
             .reads
             .into_iter()
-            .filter(|r| may_change_acl(r))
+            .filter(|r| may_change_acl(r) && !(r.is_dir() && readable_by_every_user(r)))
             .collect();
         // The same for a parent: one this process may not re-ACL is not the
         // user's (a folder of the system's), and is listable by `Users`
@@ -291,11 +295,17 @@ impl OfflineGrant {
             .into_iter()
             .filter(|p| p.is_dir() && may_change_acl(p))
             .collect();
-        // A tool folder is the user's own (inside the profile, not the profile itself): one that is not is left out.
+        // A tool folder is the user's own (inside the profile, not the profile itself): one that is not is left out,
+        // and so is one every user may already read.
         let tools = self
             .tools
             .into_iter()
-            .filter(|t| t.is_dir() && may_change_acl(t) && refuse_broad(&t.to_string_lossy(), profile).is_ok())
+            .filter(|t| {
+                t.is_dir()
+                    && may_change_acl(t)
+                    && refuse_broad(&t.to_string_lossy(), profile).is_ok()
+                    && !readable_by_every_user(t)
+            })
             .collect();
         Ok(Self {
             user: self.user,
@@ -306,6 +316,14 @@ impl OfflineGrant {
             held: self.held,
         })
     }
+}
+
+/// Whether `Users` or `Everyone` may read `dir` and everything beneath it (an entry that passes down
+/// [`READ_EXECUTE`]): the setup's accounts are in `Users`, so such a folder needs no grant of its own.
+fn readable_by_every_user(dir: &Path) -> bool {
+    ["S-1-5-32-545", "S-1-1-0"]
+        .iter()
+        .any(|who| passes_down(dir, who, READ_EXECUTE).unwrap_or(false))
 }
 
 /// Refuse an msys run whose root hands the msys account rights that no revoke
@@ -2375,6 +2393,16 @@ impl Drop for AclLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder every user may read (as a drive's projects folder is) needs no read grant, so a run started in a large
+    /// one does not walk it; a folder of the user's own (in the profile's temp) does.
+    #[test]
+    fn a_folder_every_user_may_read_is_not_granted() {
+        let shared = data_drive_folder();
+        assert!(readable_by_every_user(shared.path()));
+        let own = tempfile::tempdir().expect("tempdir");
+        assert!(!readable_by_every_user(own.path()));
+    }
 
     /// `path`'s owner and ACL, as Windows reports them, for a failure
     /// message: what a test's precondition actually found, so a run on

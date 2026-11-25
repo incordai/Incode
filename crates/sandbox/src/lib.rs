@@ -443,9 +443,11 @@ impl Sandbox {
                 .map(|found| cwd.join(found))
         });
         // The lease, and the run-pool account the run took (if any).
+        trace("taking the lease");
         #[cfg(windows)]
         let (lease, pool_account) =
             self.windows_lease(&roots, &temp, cwd, &helper, program_path.as_deref(), &mut offline)?;
+        trace("lease taken");
         // As the offline account, the command may only reach the loopback
         // ports the setup's filter permits: the proxy listens on one.
         #[cfg(windows)]
@@ -593,7 +595,12 @@ impl Sandbox {
         let mut granted = grant.clone();
         granted.push(temp.path.clone());
         let pool = match offline.as_ref().filter(|_| pool_run) {
-            Some(ready) => Some(windows::acl::take_pool_account(&ready.pool)?),
+            Some(ready) => {
+                trace("taking a pool account");
+                let taken = windows::acl::take_pool_account(&ready.pool)?;
+                trace(&format!("took {}", taken.1));
+                Some(taken)
+            }
             None => None,
         };
         // The account this run took: its kept roots are granted to it.
@@ -656,6 +663,7 @@ impl Sandbox {
         });
         let pool_account = pool.map(|(_, name, _)| name);
         let msys = account.as_ref().is_some_and(|a| a.per_run);
+        trace("granting the run's folders");
         match windows::acl::Lease::acquire(&grant, &temp.path, account) {
             // A run-pool run's kept roots: granted to its account once and kept, then only checked (no walk). Never
             // best effort: a run whose kept folder cannot be granted is refused.
@@ -749,15 +757,18 @@ impl Sandbox {
         cwd: &Path,
     ) -> Result<Outcome, String> {
         let (mut cmd, guard) = self.command(program, args, cwd)?;
+        trace("command prepared; starting the helper");
         let wall = self.policy.limits.wall_secs.map(Duration::from_secs);
         let own_group = guard.own_group;
         let child = cmd
             .spawn()
             .map_err(|e| format!("cannot start the helper: {e}"))?;
+        trace(&format!("helper started (pid {}); waiting", child.id()));
         if own_group {
             forward_signals_to_group(child.id());
         }
         let (status, timed_out) = wait(child, wall, own_group)?;
+        trace("the helper ended");
         Ok(Outcome {
             status,
             timed_out,
@@ -931,6 +942,14 @@ fn wrap_platform(helper: &Path, spec: &EnterSpec, roots: &[PathBuf]) -> Command 
 #[cfg(not(target_os = "macos"))]
 fn wrap_platform(helper: &Path, _spec: &EnterSpec, _roots: &[PathBuf]) -> Command {
     Command::new(helper)
+}
+
+/// `INSBX_TRACE` set: one line on stderr per stage of a run, to find where one stops (2026-11-26: a confined run
+/// started from a console-less parent's new console stopped before its helper). Nothing otherwise.
+pub(crate) fn trace(stage: &str) {
+    if std::env::var_os("INSBX_TRACE").is_some() {
+        eprintln!("insbx trace: {stage}");
+    }
 }
 
 /// A command gets its own process group only when it has a wall-clock limit,
