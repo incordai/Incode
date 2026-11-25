@@ -21,6 +21,16 @@
 //! one file per holder), and a holder's liveness is its named mutex `Global\insbx-label-<holder>`, so a run that crashed
 //! is found dead by the next run's sweep, which puts the label back.
 //!
+//! # Two runs at once: no run writes another's folders
+//!
+//! Every pool command is Low, so a Low label alone would let run B write run A's folder wherever the folder's ACL lets
+//! B (any authenticated user, under such a drive root): measured 2026-11-25, B wrote a file into A's folder while A ran.
+//! So each labelled folder also carries one inheritable DENY entry, for writing, for every pool account that does NOT
+//! hold it now ([`set_denies`]): explicit and nearer, it comes before the inherited allow, while each holder keeps the
+//! grant its own run gave it. A folder two runs name (agy's own folders, one repository's `.git`) is held by both, so
+//! neither is denied. The deny set is the pool minus the live holders' accounts, recomputed under the lock whenever a
+//! holder comes or goes, and removed with the label when the last holder ends.
+//!
 //! Called by `crate::Sandbox::windows_lease` (lib.rs) for a pool run, after its grants ([`super::acl::Lease`] holds the
 //! [`LabelLease`] and drops it after taking its grants back). Siblings: [`super::acl`]'s grant records and sweep, which
 //! this mirrors for labels.
@@ -36,13 +46,24 @@ use windows_sys::Win32::Security::Authorization::{
     SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetSecurityDescriptorSacl, InitializeAcl, ACL, ACL_REVISION, LABEL_SECURITY_INFORMATION,
+    AddAccessDeniedAceEx, AddAce, EqualSid, GetAce, GetLengthSid, GetSecurityDescriptorControl,
+    GetSecurityDescriptorSacl, InitializeAcl, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE, LABEL_SECURITY_INFORMATION,
+    OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenMutexW, ReleaseMutex, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
 };
 
-use super::token::{last_error, security_descriptor, wide, OwnedHandle};
+use super::token::{last_error, security_descriptor, sid, wide, LocalPtr, OwnedHandle};
+
+/// What a deny entry takes from a pool account that does not hold the folder: every right that changes a file or a
+/// folder (write and append data, write extended attributes and attributes, delete, delete a child, change the ACL or
+/// the owner), none that reads it.
+const DENY_WRITE: u32 = 0x000D_0156;
+/// `ACCESS_DENIED_ACE_TYPE`, spelled numerically (its constant is in a feature this crate does not enable).
+const ACCESS_DENIED: u8 = 1;
 
 /// The label a run's folders get: Low, inherited by files and folders beneath, no write up.
 const LOW_LABEL: &str = "S:(ML;OICI;NW;;;LW)";
@@ -56,6 +77,10 @@ const LOCK_WAIT_MS: u32 = 120_000;
 pub(crate) struct LabelLease {
     dir: PathBuf,
     holder: String,
+    /// This run's pool account (its SID), written in its holder file.
+    account: String,
+    /// Every pool account's SID: the ones that may be denied.
+    pool: Vec<String>,
     /// The folders this lease recorded itself on, so far.
     paths: Vec<PathBuf>,
     /// Tells a later sweep this holder is alive; closed after [`Drop`] has given the labels back.
@@ -71,21 +96,34 @@ impl std::fmt::Debug for LabelLease {
 }
 
 impl LabelLease {
-    /// Label each of `paths` Low for this run (the sweep of dead runs' labels first).
+    /// Label each of `paths` Low for this run, whose pool account is `account`, and deny writing them to every other
+    /// account of `pool` that does not hold them (the sweep of dead runs' labels first).
     ///
     /// # Errors
-    /// When a folder's label cannot be read, recorded or set; what this lease already did is given back as it drops.
-    pub(crate) fn acquire(paths: &[PathBuf]) -> Result<Self, String> {
-        Self::acquire_in(&labels_dir(), paths)
+    /// When a folder's label or access list cannot be read, recorded or set; what this lease already did is given back
+    /// as it drops.
+    pub(crate) fn acquire(
+        paths: &[PathBuf],
+        account: &str,
+        pool: &[String],
+    ) -> Result<Self, String> {
+        Self::acquire_in(&labels_dir(), paths, account, pool)
     }
 
-    fn acquire_in(dir: &Path, paths: &[PathBuf]) -> Result<Self, String> {
+    fn acquire_in(
+        dir: &Path,
+        paths: &[PathBuf],
+        account: &str,
+        pool: &[String],
+    ) -> Result<Self, String> {
         let _lock = Lock::take()?;
         sweep(dir);
         let (holder, alive) = claim_holder()?;
         let mut lease = Self {
             dir: dir.to_path_buf(),
             holder,
+            account: account.to_string(),
+            pool: pool.to_vec(),
             paths: Vec::new(),
             _alive: alive,
         };
@@ -121,13 +159,24 @@ impl LabelLease {
         if !previous.exists() {
             write_atomic(&previous, &current)?;
         }
-        write_atomic(&key_dir.join(format!("{}.holder", self.holder)), "")?;
+        // Every pool account any holder knew of, so a later release can deny or clear them all.
+        let mut pool = read_lines(&key_dir.join("pool"));
+        for sid in &self.pool {
+            if !pool.contains(sid) {
+                pool.push(sid.clone());
+            }
+        }
+        write_atomic(&key_dir.join("pool"), &pool.join("\n"))?;
+        write_atomic(
+            &key_dir.join(format!("{}.holder", self.holder)),
+            &self.account,
+        )?;
         // Listed before the change, so a failure part-way is given back as the lease drops.
         self.paths.push(path.to_path_buf());
         if !is_low_inheritable(&current) {
             set_label(path, LOW_LABEL)?;
         }
-        Ok(())
+        reconcile(&key_dir, path)
     }
 }
 
@@ -156,37 +205,249 @@ fn sweep(dir: &Path) {
     }
 }
 
-/// Forget the dead holders of one folder's record; with no live one left, put its label back and drop the record.
-/// A label that cannot be put back keeps its record for the next sweep.
+/// Forget the dead holders of one folder's record. With live ones left, deny the accounts that no longer hold it; with
+/// none, clear the denies, put its label back and drop the record. What cannot be changed keeps its record for the next
+/// sweep.
 fn release(key_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(key_dir) else {
+    let live = live_holders(key_dir);
+    let path = std::fs::read_to_string(key_dir.join("path"))
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists());
+    if !live.is_empty() {
+        if let Some(path) = path {
+            if let Err(e) = reconcile(key_dir, &path) {
+                eprintln!(
+                    "insbx: {}: {e}; tried again at the next run",
+                    path.display()
+                );
+            }
+        }
         return;
+    }
+    if let Some(path) = path {
+        let previous = std::fs::read_to_string(key_dir.join("previous")).unwrap_or_default();
+        let pool = read_lines(&key_dir.join("pool"));
+        if set_denies(&path, &pool, &[]).is_err() || set_label(&path, &restored(&previous)).is_err()
+        {
+            return;
+        }
+    }
+    let _ = std::fs::remove_dir_all(key_dir);
+}
+
+/// The accounts of a folder's live holders; a dead holder's file is removed.
+fn live_holders(key_dir: &Path) -> Vec<String> {
+    let mut live = Vec::new();
+    let Ok(entries) = std::fs::read_dir(key_dir) else {
+        return live;
     };
-    let mut live = false;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(holder) = name.strip_suffix(".holder") else {
             continue;
         };
         if holder_alive(holder) {
-            live = true;
+            live.push(
+                std::fs::read_to_string(entry.path())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            );
         } else {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    if live {
-        return;
+    live
+}
+
+/// Deny writing `path` to every recorded pool account that no live holder runs as.
+fn reconcile(key_dir: &Path, path: &Path) -> Result<(), String> {
+    let holders = live_holders(key_dir);
+    let pool = read_lines(&key_dir.join("pool"));
+    let deny: Vec<String> = pool
+        .iter()
+        .filter(|sid| !holders.contains(sid))
+        .cloned()
+        .collect();
+    set_denies(path, &pool, &deny)
+}
+
+/// The non-empty lines of a record file (none when it is missing).
+fn read_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Make `path`'s own deny entries for the accounts of `pool` exactly `deny` (inheritable, [`DENY_WRITE`]): those this
+/// module wrote for other accounts are removed, the folder's other entries are kept as they are and in their order, and
+/// nothing is written when the set is already right. Under the ACL lock of `super::acl`, as its grants are.
+fn set_denies(path: &Path, pool: &[String], deny: &[String]) -> Result<(), String> {
+    let pool_sids = pool.iter().map(|s| sid(s)).collect::<Result<Vec<_>, _>>()?;
+    let deny_sids = deny.iter().map(|s| sid(s)).collect::<Result<Vec<_>, _>>()?;
+    let _acl = super::acl::AclLock::take()?;
+    // SAFETY: Win32 security calls; the descriptor (and so every ACE pointer into its DACL) lives in `sd` until the
+    // end; the new ACL lives in `buf` across the call that writes it.
+    unsafe {
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+        let err = GetNamedSecurityInfoW(
+            wide(path).as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut raw,
+        );
+        if err != 0 {
+            return Err(format!("reading its access list failed with error {err}"));
+        }
+        let sd = LocalPtr(raw);
+        if dacl.is_null() {
+            return Err(
+                "it has no access list at all, so its writes cannot be limited".to_string(),
+            );
+        }
+        let ours = |s: *mut core::ffi::c_void| pool_sids.iter().any(|p| EqualSid(p.0, s) != 0);
+        let mut kept: Vec<(*mut core::ffi::c_void, u16)> = Vec::new();
+        let mut current: Vec<*mut core::ffi::c_void> = Vec::new();
+        for i in 0..u32::from((*dacl).AceCount) {
+            let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+            if GetAce(dacl, i, &mut ace) == 0 {
+                return Err(last_error("GetAce"));
+            }
+            let header = &*(ace as *const ACE_HEADER);
+            // Inherited entries are the parent's to give; Windows puts them back below the explicit ones.
+            if u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+                continue;
+            }
+            if header.AceType == ACCESS_DENIED {
+                let denied = &*(ace as *const ACCESS_DENIED_ACE);
+                let who = std::ptr::addr_of!(denied.SidStart) as *mut core::ffi::c_void;
+                if denied.Mask == DENY_WRITE && ours(who) {
+                    current.push(who);
+                    continue;
+                }
+            }
+            kept.push((ace, header.AceSize));
+        }
+        let same = current.len() == deny_sids.len()
+            && deny_sids
+                .iter()
+                .all(|d| current.iter().any(|c| EqualSid(d.0, *c) != 0));
+        if same {
+            return Ok(());
+        }
+        let revision = u32::from((*dacl).AclRevision).max(ACL_REVISION);
+        let deny_size: usize = deny_sids
+            .iter()
+            .map(|d| {
+                std::mem::size_of::<ACCESS_DENIED_ACE>() - std::mem::size_of::<u32>()
+                    + GetLengthSid(d.0) as usize
+            })
+            .sum();
+        let size = (std::mem::size_of::<ACL>()
+            + kept.iter().map(|(_, s)| usize::from(*s)).sum::<usize>()
+            + deny_size
+            + 3)
+            & !3;
+        let mut buf = vec![0u32; size / 4];
+        let new = buf.as_mut_ptr().cast::<ACL>();
+        if InitializeAcl(new, size as u32, revision) == 0 {
+            return Err(last_error("InitializeAcl"));
+        }
+        // The denies first: explicit deny entries come before explicit allow entries.
+        for d in &deny_sids {
+            if AddAccessDeniedAceEx(
+                new,
+                revision,
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                DENY_WRITE,
+                d.0,
+            ) == 0
+            {
+                return Err(last_error("AddAccessDeniedAceEx"));
+            }
+        }
+        for (ace, size) in &kept {
+            if AddAce(new, revision, u32::MAX, *ace, u32::from(*size)) == 0 {
+                return Err(last_error("AddAce"));
+            }
+        }
+        let mut control: u16 = 0;
+        let mut sd_revision = 0u32;
+        GetSecurityDescriptorControl(sd.0, &mut control, &mut sd_revision);
+        let protection = if control & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        let err = SetNamedSecurityInfoW(
+            wide(path).as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | protection,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            new,
+            std::ptr::null(),
+        );
+        if err != 0 {
+            return Err(format!("changing its access list failed with error {err}"));
+        }
+        drop(buf);
     }
-    let path = std::fs::read_to_string(key_dir.join("path"))
-        .ok()
-        .map(PathBuf::from);
-    let previous = std::fs::read_to_string(key_dir.join("previous")).unwrap_or_default();
-    if let Some(path) = path.filter(|p| p.exists()) {
-        if set_label(&path, &restored(&previous)).is_err() {
-            return;
+    Ok(())
+}
+
+/// The accounts of `pool` this module denies on `path` now (the tests read it).
+#[cfg(test)]
+fn current_denies(path: &Path, pool: &[String]) -> Vec<String> {
+    let pool_sids: Vec<LocalPtr> = pool.iter().filter_map(|s| sid(s).ok()).collect();
+    let mut out = Vec::new();
+    // SAFETY: as in `set_denies`, reading only.
+    unsafe {
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+        if GetNamedSecurityInfoW(
+            wide(path).as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut raw,
+        ) != 0
+        {
+            return out;
+        }
+        let _sd = LocalPtr(raw);
+        for i in 0..u32::from((*dacl).AceCount) {
+            let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+            if GetAce(dacl, i, &mut ace) == 0 {
+                continue;
+            }
+            let header = &*(ace as *const ACE_HEADER);
+            if header.AceType != ACCESS_DENIED || u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+                continue;
+            }
+            let denied = &*(ace as *const ACCESS_DENIED_ACE);
+            let who = std::ptr::addr_of!(denied.SidStart) as *mut core::ffi::c_void;
+            if denied.Mask == DENY_WRITE && pool_sids.iter().any(|p| EqualSid(p.0, who) != 0) {
+                if let Ok(text) = super::token::sid_to_string(who) {
+                    out.push(text);
+                }
+            }
         }
     }
-    let _ = std::fs::remove_dir_all(key_dir);
+    out
 }
 
 /// Whether a label (its SDDL, as [`label_sddl`] gives it) already labels the folder and what is created beneath it Low

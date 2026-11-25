@@ -590,6 +590,12 @@ impl Sandbox {
             Some(ready) => Some(windows::acl::take_pool_account(&ready.pool)?),
             None => None,
         };
+        // The account this run took, and every pool account: the others are denied this run's folders (`windows::label`).
+        let pool_sid = pool.as_ref().map(|(_, _, sid)| sid.clone()).unwrap_or_default();
+        let pool_sids: Vec<String> = offline
+            .as_ref()
+            .map(|ready| ready.pool.iter().map(|(_, sid)| sid.clone()).collect())
+            .unwrap_or_default();
         let account = offline.as_ref().map(|ready| {
             let mut reads = windows::offline_reads(
                 &granted,
@@ -633,10 +639,11 @@ impl Sandbox {
         let msys = account.as_ref().is_some_and(|a| a.per_run);
         match windows::acl::Lease::acquire(&grant, &temp.path, account) {
             // A run-pool command runs at Low integrity (`windows::token::plain`): the folders it is granted, and only
-            // those, are labelled Low for the run, so it can write nowhere else whatever a folder grants (the owner,
-            // 2026-11-25). Never best effort: a run whose folders cannot be labelled is refused.
+            // those, are labelled Low for the run, so it can write nowhere else whatever a folder grants, and every
+            // other pool account is denied writing them while it runs, so two runs never write each other's folders
+            // (the owner, 2026-11-25). Never best effort: a run whose folders cannot be prepared is refused.
             Ok(mut lease) if pool_account.is_some() => {
-                let labels = windows::label::LabelLease::acquire(&granted)
+                let labels = windows::label::LabelLease::acquire(&granted, &pool_sid, &pool_sids)
                     .map_err(|e| format!("the run's folders could not be prepared for it, so it was not run: {e}"))?;
                 lease.hold_labels(labels);
                 Ok((Some(lease), pool_account))

@@ -181,7 +181,7 @@ use windows_sys::Win32::Security::{
     SE_DACL_PROTECTED, SUB_CONTAINERS_AND_OBJECTS_INHERIT, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, READ_CONTROL, WRITE_DAC,
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenMutexW, ReleaseMutex, WaitForMultipleObjects, WaitForSingleObject,
@@ -205,8 +205,12 @@ const READ_EXECUTE: u32 = 0x0012_00A9;
 /// attributes of what is in it; no file's contents, no ACL, no write.
 const LIST_ONLY: u32 = 0x0010_00A1;
 /// The rights the user keeps beneath a root the offline account writes to:
-/// what owning a file gives, reading and changing its ACL.
-const ACL_RIGHTS: u32 = READ_CONTROL | WRITE_DAC;
+/// what owning a file gives, reading and changing its ACL, and changing its
+/// label (`WRITE_OWNER`): a run-pool run labels its roots Low
+/// (`super::label`), and a folder whose user has only what an inherited
+/// `Authenticated Users: Modify` and ownership give (any folder made at a
+/// drive root) refused that with error 5 (measured 2026-11-25).
+const ACL_RIGHTS: u32 = READ_CONTROL | WRITE_DAC | WRITE_OWNER;
 /// OWNER RIGHTS, `S-1-3-4`: the ACE for it replaces the rights an owner holds
 /// implicitly (`READ_CONTROL | WRITE_DAC`) with the ACE's own.
 const OWNER_RIGHTS: &str = "S-1-3-4";
@@ -2306,11 +2310,12 @@ impl Drop for AccountLock {
 
 /// The cross-process lock around an ACL change, released on drop. A
 /// Windows mutex is recursive for the thread that holds it, so a caller may
-/// hold it across several [`change`]s, which each take it again.
-struct AclLock(HANDLE);
+/// hold it across several [`change`]s, which each take it again. Also taken by
+/// `super::label` around its deny entries, so they never interleave with a grant.
+pub(crate) struct AclLock(HANDLE);
 
 impl AclLock {
-    fn take() -> Result<Self, String> {
+    pub(crate) fn take() -> Result<Self, String> {
         // SAFETY: a NUL-terminated name; the handle is owned by the guard.
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, wide("Global\\insbx-acl").as_ptr());
