@@ -133,6 +133,8 @@ pub(crate) mod acl;
 pub(crate) mod cred;
 #[cfg(windows)]
 mod helper;
+#[cfg(windows)]
+pub(crate) mod relay;
 pub mod offline;
 #[cfg(windows)]
 pub(crate) mod setup;

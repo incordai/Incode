@@ -474,7 +474,13 @@ fn what_native_cannot_enforce_is_refused_and_said() {
         &d.ws,
     );
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
-    assert!(text(&o).contains("write-restricted token"), "{}", text(&o));
+    // SPEC CHANGED (the owner, 2026-11-25): with `setup-windows --pool` done, a confined run with the network
+    // allowed is a run-pool account's; without a pool it is the write-restricted token, as before.
+    assert!(
+        text(&o).contains("write-restricted token") || text(&o).contains("run-pool account"),
+        "{}",
+        text(&o)
+    );
     let mut refused = vec![
         vec!["-w", ".", "--deny-read", secret.to_str().expect("utf8")],
         vec!["--fsize", "1"],

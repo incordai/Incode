@@ -137,7 +137,7 @@ pub struct EnterSpec {
     /// travels in [`INNER_ENV`] (never on a command line); always empty in a spec passed as an argument.
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub inner_credentials: Vec<windows::cred::Copied>,
+    pub(crate) inner_credentials: Vec<windows::cred::Copied>,
 }
 
 /// Who a run's command runs as, for its [`EnterSpec`]: the run's private SID

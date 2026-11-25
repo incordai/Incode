@@ -132,12 +132,13 @@ pub(crate) fn enter(
             .map_err(|e| sandbox(format!("job object: {e}")))
     })?;
 
-    let child = if spec.offline == Offline::Launch {
+    // A run-pool run started from Git Bash also has its standard handles relayed ([`super::relay`]).
+    let (child, relay) = if spec.offline == Offline::Launch {
         launch_offline(spec, program, args, &job)?
     } else {
         let token = token_for(spec)?;
         let (application, mut line) = command_for(program, args)?;
-        start(token.as_ref(), &application, &mut line, Some(&job))?
+        (start(token.as_ref(), &application, &mut line, Some(&job))?, None)
     };
 
     // Wait for the command, or for the parent to disappear.
@@ -163,6 +164,10 @@ pub(crate) fn enter(
     // run has its own process group; closing the job would do the same.
     // SAFETY: the job handle is ours.
     unsafe { TerminateJobObject(job.0, 1) };
+    // Everything that could write the relayed output has ended with the job: the last of it reaches the caller first.
+    if let Some(r) = relay {
+        r.finish();
+    }
     Ok(code as i32)
 }
 
@@ -425,7 +430,7 @@ fn launch_offline(
     program: &OsString,
     args: &[OsString],
     job: &OwnedHandle,
-) -> Result<OwnedHandle, Failure> {
+) -> Result<(OwnedHandle, Option<super::relay::Relay>), Failure> {
     let record = spec
         .offline_record
         .as_ref()
@@ -495,7 +500,15 @@ fn launch_offline(
         // The handle values are copied as they are: they are valid in the
         // second helper because seclogon creates it as this process's child
         // with inheritance, so they must be inheritable here.
-        let si = startup_info();
+        let mut si = startup_info();
+        // A run-pool run: a Git Bash (msys) pipe among them is one the pool account may not open by name, which msys
+        // programs do; it gets a plain pipe instead, relayed by this helper (`super::relay`).
+        let mut relay = None;
+        if spec.pool_account.is_some() {
+            let (handles, r) = super::relay::interpose([si.hStdInput, si.hStdOutput, si.hStdError]).map_err(sandbox)?;
+            (si.hStdInput, si.hStdOutput, si.hStdError) = (handles[0], handles[1], handles[2]);
+            relay = r;
+        }
         // Made again only when refused because another run's call was still
         // starting seclogon ([`super::SECLOGON_STARTING`]). A fresh copy of
         // the command line each time: the call may write to it.
@@ -531,6 +544,11 @@ fn launch_offline(
         };
         let thread = OwnedHandle(pi.hThread);
         let process = OwnedHandle(pi.hProcess);
+        // The second helper holds its own copies of the relayed pipe ends now: this helper's go, so the output pipes
+        // end when the command's side does.
+        if let Some(r) = relay.as_mut() {
+            r.started();
+        }
         if AssignProcessToJobObject(job.0, process.0) == 0 {
             let e = last_error("AssignProcessToJobObject");
             TerminateProcess(process.0, 1);
@@ -559,7 +577,7 @@ fn launch_offline(
             TerminateProcess(process.0, 1);
             return Err(sandbox(e));
         }
-        Ok(process)
+        Ok((process, relay))
     }
 }
 
