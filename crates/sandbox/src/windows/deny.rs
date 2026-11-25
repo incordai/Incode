@@ -17,10 +17,12 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     AddAccessDeniedAceEx, AddAce, EqualSid, GetAce, GetLengthSid, GetSecurityDescriptorControl,
-    InitializeAcl, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE,
-    DACL_SECURITY_INFORMATION, INHERITED_ACE, OBJECT_INHERIT_ACE,
-    PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    InitializeAcl, InitializeSecurityDescriptor, SetKernelObjectSecurity, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, INHERITED_ACE, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
+    SECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
+use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 
 use super::token::{last_error, sid, wide, LocalPtr};
 
@@ -73,8 +75,12 @@ pub(crate) fn set_denies(path: &Path, pool: &[String], deny: &[String], inherit:
                 return Err(last_error("GetAce"));
             }
             let header = &*(ace as *const ACE_HEADER);
-            // Inherited entries are the parent's to give; Windows puts them back below the explicit ones.
+            // Inherited entries: written with an inherited deny, Windows recomputes them from the parent as it writes
+            // the tree; written on the folder alone (no walk), they are kept as they are, in their place.
             if u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+                if !inherit {
+                    kept.push((ace, header.AceSize));
+                }
                 continue;
             }
             if header.AceType == ACCESS_DENIED {
@@ -119,6 +125,12 @@ pub(crate) fn set_denies(path: &Path, pool: &[String], deny: &[String], inherit:
         let mut control: u16 = 0;
         let mut sd_revision = 0u32;
         GetSecurityDescriptorControl(sd.0, &mut control, &mut sd_revision);
+        if !inherit {
+            // The folder alone, through its own handle: `SetKernelObjectSecurity` stores the list on this object and,
+            // unlike `SetNamedSecurityInfoW`, never walks what is beneath (measured 2026-11-26: on a drive root the
+            // setup walked the whole drive). Its protection and auto-inherit bits are written back as they were.
+            return write_folder_only(path, new, control);
+        }
         let protection = if control & SE_DACL_PROTECTED != 0 {
             PROTECTED_DACL_SECURITY_INFORMATION
         } else {
@@ -137,6 +149,40 @@ pub(crate) fn set_denies(path: &Path, pool: &[String], deny: &[String], inherit:
             return Err(format!("changing its access list failed with error {err}"));
         }
         drop(buf);
+    }
+    Ok(())
+}
+
+/// Write `dacl` on `path` alone, through a handle (no walk beneath it), keeping `control`'s protection and auto-inherit
+/// bits. The same way `super::acl` lists a parent folder.
+///
+/// # Safety
+/// `dacl` must be a valid ACL for the duration of the call.
+unsafe fn write_folder_only(path: &Path, dacl: *mut ACL, control: u16) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    let folder = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|e| format!("opening it to change its access list: {e}"))?;
+    let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+    let psd: *mut core::ffi::c_void = (&raw mut sd).cast();
+    if InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION) == 0 {
+        return Err(last_error("InitializeSecurityDescriptor"));
+    }
+    if SetSecurityDescriptorDacl(psd, 1, dacl, 0) == 0 {
+        return Err(last_error("SetSecurityDescriptorDacl"));
+    }
+    let kept = SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+    if SetSecurityDescriptorControl(psd, kept, control & kept) == 0 {
+        return Err(last_error("SetSecurityDescriptorControl"));
+    }
+    if SetKernelObjectSecurity(folder.as_raw_handle(), DACL_SECURITY_INFORMATION, psd) == 0 {
+        return Err(last_error("SetKernelObjectSecurity"));
     }
     Ok(())
 }
@@ -227,6 +273,26 @@ mod tests {
         assert!(current_denies(&dir, &pool()).is_empty());
         // The user, who made the folder, still writes it.
         std::fs::write(dir.join("g.txt"), "y").expect("still writable by the user");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live: a deny on the folder alone is written without walking beneath it (a drive root was walked whole, measured
+    /// 2026-11-26): a file already inside carries no entry for the account, and the folder keeps its inherited ones.
+    #[test]
+    fn a_folder_only_deny_never_reaches_what_is_inside() {
+        let dir = scratch("folder-only");
+        std::fs::write(dir.join("inside.txt"), "x").expect("file");
+        let acl_of = |p: &std::path::Path| {
+            String::from_utf8_lossy(&std::process::Command::new("icacls").arg(p).output().expect("icacls").stdout)
+                .into_owned()
+        };
+        let inherited_before = acl_of(&dir).matches("(I)").count();
+        set_denies(&dir, &pool(), &[RUN_2.to_string()], false).expect("deny");
+        assert_eq!(current_denies(&dir, &pool()), [RUN_2]);
+        assert!(!acl_of(&dir.join("inside.txt")).contains("1002"), "the file inside was not touched");
+        assert_eq!(acl_of(&dir).matches("(I)").count(), inherited_before, "the folder's inherited entries are kept");
+        set_denies(&dir, &pool(), &[], false).expect("clear");
+        assert!(current_denies(&dir, &pool()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
