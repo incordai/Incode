@@ -247,7 +247,7 @@ pub(crate) struct OfflineGrant {
     /// A run-pool account's lock, already taken by [`take_pool_account`] (which chose the account): held by the lease
     /// for its whole life instead of the msys lock. A pool run is `per_run` too, and runs with the account's own token,
     /// so it is also granted its private temp directory (the run's SID is in no token).
-    pub held: Option<std::sync::Arc<AccountLock>>,
+    pub held: Option<std::rc::Rc<AccountLock>>,
 }
 
 impl std::fmt::Debug for AccountLock {
@@ -384,12 +384,14 @@ pub(crate) struct Lease {
     account_roots: Vec<PathBuf>,
     /// An msys run: the account's ACEs are this run's alone, none kept.
     msys: bool,
+    /// A run-pool run: its folders' Low labels (`super::label`), given back after [`Drop`] has taken the grants back.
+    labels: Option<super::label::LabelLease>,
     /// The named mutex that tells a later sweep this run is alive.
     _alive: OwnedHandle,
     /// An msys run: the lock that keeps msys runs one at a time, held to the
     /// end of the lease (after [`Drop`] has taken the grants back, being
     /// declared last).
-    _msys: Option<std::sync::Arc<AccountLock>>,
+    _msys: Option<std::rc::Rc<AccountLock>>,
 }
 
 impl std::fmt::Debug for Lease {
@@ -474,7 +476,7 @@ impl Lease {
         // waits (and says so) while another holds it.
         let msys_lock = match held {
             Some(lock) => Some(lock),
-            None => msys.then(MsysLock::take).transpose()?.map(std::sync::Arc::new),
+            None => msys.then(MsysLock::take).transpose()?.map(std::rc::Rc::new),
         };
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         sweep(dir);
@@ -515,6 +517,7 @@ impl Lease {
             walked: Vec::new(),
             account_roots: Vec::new(),
             msys,
+            labels: None,
             _alive: alive,
             _msys: msys_lock,
         };
@@ -648,6 +651,11 @@ impl Lease {
     /// restricting SIDs, and the only root SIDs it carries.
     pub(crate) fn root_sids(&self) -> &[String] {
         &self.root_sids
+    }
+
+    /// A run-pool run's Low labels, held as long as this lease (`crate::Sandbox::windows_lease`).
+    pub(crate) fn hold_labels(&mut self, labels: super::label::LabelLease) {
+        self.labels = Some(labels);
     }
 }
 
@@ -2220,7 +2228,7 @@ pub(crate) fn pool_lock_name(account: &str) -> String {
 ///
 /// # Errors
 /// With no pool, when a lock cannot be made, or when every account stays busy past the wait.
-pub(crate) fn take_pool_account(pool: &[(String, String)]) -> Result<(std::sync::Arc<AccountLock>, String, String), String> {
+pub(crate) fn take_pool_account(pool: &[(String, String)]) -> Result<(std::rc::Rc<AccountLock>, String, String), String> {
     take_pool_account_within(pool, MSYS_WAIT_MS, true)
 }
 
@@ -2229,7 +2237,7 @@ fn take_pool_account_within(
     pool: &[(String, String)],
     wait_ms: u32,
     say: bool,
-) -> Result<(std::sync::Arc<AccountLock>, String, String), String> {
+) -> Result<(std::rc::Rc<AccountLock>, String, String), String> {
     if pool.is_empty() {
         return Err("the run pool is not set up (insbx setup-windows --pool)".to_string());
     }
@@ -2280,7 +2288,9 @@ fn take_pool_account_within(
             }
         }
         let (name, sid) = pool[i].clone();
-        Ok((std::sync::Arc::new(AccountLock(handles[i])), name, sid))
+        // An `Rc`, not an `Arc`: the lock's handle is released by the thread that took it (`ReleaseMutex`), and the
+        // lease that holds it never leaves that thread.
+        Ok((std::rc::Rc::new(AccountLock(handles[i])), name, sid))
     }
 }
 

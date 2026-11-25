@@ -131,6 +131,7 @@ use crate::Status;
 pub(crate) mod acl;
 #[cfg(windows)]
 pub(crate) mod cred;
+pub(crate) mod label;
 #[cfg(windows)]
 mod helper;
 #[cfg(windows)]
@@ -316,8 +317,8 @@ pub fn fs_status(fs: &Fs, net: NetMode, setup: &Result<offline::Ready, String>) 
     if let Some(ready) = setup.as_ref().ok().filter(|r| net == NetMode::Allow && !r.pool.is_empty()) {
         return Status::Enforced(format!(
             "a run-pool account of its own ({} accounts, insbx-run-N), with its normal token so Windows TLS \
-             works: {writes}, each granted to that account for this run alone and taken back after it; it also \
-             may write where Users or Everyone may (as any standard account), and reads what Users may and what \
+             works, at Low integrity: {writes}, each granted to that account and labelled Low for this run alone \
+             and given back after it, and nowhere else whatever a folder grants; it reads what Users may and what \
              the run grants it; package caches are the run's own",
             ready.pool.len()
         ));
@@ -1442,7 +1443,9 @@ mod tests {
         assert!(matches!(fs_status(&fs, NetMode::Deny, &none), Status::Enforced(s) if s.contains("insbx-msys")));
         fs.msys = false;
         assert!(matches!(fs_status(&fs, NetMode::Deny, &none), Status::Enforced(s) if !s.contains("msys")));
-        // With the network allowed and a run pool set up: the pool account's own token, and what it still may do.
+        // With the network allowed and a run pool set up: the pool account's own token at Low integrity, which writes
+        // nowhere but the run's folders (Watchman keys on this: it uses the pool only when the line no longer says
+        // the run may also write where Users or Everyone may).
         let pooled = Ok(offline::Ready {
             sid: "S-1-5-21-1-1009".into(),
             msys_sid: "S-1-5-21-1-1010".into(),
@@ -1451,7 +1454,11 @@ mod tests {
             pool: vec![("insbx-run-1".into(), "S-1-5-21-1-1011".into())],
         });
         let s = fs_status(&fs, NetMode::Allow, &pooled);
-        assert!(matches!(&s, Status::Enforced(t) if t.contains("run-pool account") && t.contains("Users or Everyone")), "{s:?}");
+        assert!(
+            matches!(&s, Status::Enforced(t) if t.contains("run-pool account") && t.contains("Low integrity")
+                && !t.contains("Users or Everyone may")),
+            "{s:?}"
+        );
         assert!(matches!(fs_status(&fs, NetMode::Allow, &none), Status::Enforced(t) if t.contains("write-restricted token")));
         assert!(matches!(fs_status(&fs, NetMode::Deny, &pooled), Status::Enforced(t) if t.contains("write-restricted token")));
     }

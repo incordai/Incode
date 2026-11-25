@@ -68,9 +68,11 @@ pub(crate) fn is_msys_pipe(h: HANDLE) -> bool {
         }
         let len = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize / 2;
         let name: Vec<u16> = buf[4..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take(len)
-            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .map(|c| u16::from_ne_bytes(*c))
             .collect();
         looks_like_msys_pipe(&String::from_utf16_lossy(&name))
     }

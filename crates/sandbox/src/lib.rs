@@ -427,8 +427,6 @@ impl Sandbox {
         } else {
             windows::setup::ready().as_ref().ok().cloned()
         };
-        #[cfg(windows)]
-        let mut pool_account: Option<String> = None;
         // The program as the helper will find it (the parent's PATH, which
         // the command's environment starts from), so the offline account
         // may read it: see `windows::offline_reads`.
@@ -440,16 +438,10 @@ impl Sandbox {
             windows::resolve_program(p, path.as_deref(), pathext.as_deref(), &exists)
                 .map(|found| cwd.join(found))
         });
+        // The lease, and the run-pool account the run took (if any).
         #[cfg(windows)]
-        let lease = self.windows_lease(
-            &roots,
-            &temp,
-            cwd,
-            &helper,
-            program_path.as_deref(),
-            &mut offline,
-            &mut pool_account,
-        )?;
+        let (lease, pool_account) =
+            self.windows_lease(&roots, &temp, cwd, &helper, program_path.as_deref(), &mut offline)?;
         // As the offline account, the command may only reach the loopback
         // ports the setup's filter permits: the proxy listens on one.
         #[cfg(windows)]
@@ -566,6 +558,7 @@ impl Sandbox {
     /// one-at-a-time lock of `Global\insbx-msys`). A grant that fails
     /// refuses the run in strict mode; best effort runs it with the writes
     /// unconfined and the network open (`offline` is cleared), and says so.
+    /// Returns the lease and, for a run-pool run, the name of the account it took.
     #[cfg(windows)]
     fn windows_lease(
         &self,
@@ -575,10 +568,9 @@ impl Sandbox {
         helper: &Path,
         program: Option<&Path>,
         offline: &mut Option<windows::offline::Ready>,
-        pool_account: &mut Option<String>,
-    ) -> Result<Option<windows::acl::Lease>, String> {
+    ) -> Result<(Option<windows::acl::Lease>, Option<String>), String> {
         if self.policy.fs.mode == FsMode::Off && offline.is_none() {
-            return Ok(None);
+            return Ok((None, None));
         }
         let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let mut grant = roots.to_vec();
@@ -637,10 +629,19 @@ impl Sandbox {
                 held: pool.as_ref().map(|(lock, _, _)| lock.clone()),
             }
         });
-        *pool_account = pool.map(|(_, name, _)| name);
+        let pool_account = pool.map(|(_, name, _)| name);
         let msys = account.as_ref().is_some_and(|a| a.per_run);
         match windows::acl::Lease::acquire(&grant, &temp.path, account) {
-            Ok(lease) => Ok(Some(lease)),
+            // A run-pool command runs at Low integrity (`windows::token::plain`): the folders it is granted, and only
+            // those, are labelled Low for the run, so it can write nowhere else whatever a folder grants (the owner,
+            // 2026-11-25). Never best effort: a run whose folders cannot be labelled is refused.
+            Ok(mut lease) if pool_account.is_some() => {
+                let labels = windows::label::LabelLease::acquire(&granted)
+                    .map_err(|e| format!("the run's folders could not be prepared for it, so it was not run: {e}"))?;
+                lease.hold_labels(labels);
+                Ok((Some(lease), pool_account))
+            }
+            Ok(lease) => Ok((Some(lease), pool_account)),
             Err(e) if lease_failure_refuses(self.strict, msys) => Err(if self.strict {
                 e
             } else {
@@ -649,7 +650,8 @@ impl Sandbox {
             Err(e) => {
                 eprintln!("insbx: writes not confined and network not denied (best effort): {e}");
                 *offline = None;
-                Ok(None)
+                // No lease, so no pool account is held either: the command runs as the caller.
+                Ok((None, None))
             }
         }
     }
