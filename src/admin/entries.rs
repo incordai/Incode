@@ -71,6 +71,12 @@ pub struct ApiModel {
     /// The catalogue id it is chosen by (`/agent <name>`). Unique, and not a
     /// local agent's id.
     pub name: String,
+    /// The heading a client lists it under, with the other models of the same
+    /// service (`Anthropic API`, `Manthan`): the operator's own words, so no
+    /// vendor's name is written in this code. Blank is `<name> API`
+    /// ([`ApiModel::group_title`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     /// The request shape the endpoint speaks. Unset is `anthropic`.
     #[serde(default)]
     pub format: crate::agent::api::WireFormat,
@@ -126,6 +132,19 @@ pub struct ApiModel {
     /// on its own (`/compact` still does).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+}
+
+impl ApiModel {
+    /// The heading it is listed under: its `group`, else `<name> API`.
+    #[must_use]
+    pub fn group_title(&self) -> String {
+        let group = self.group.trim();
+        if group.is_empty() {
+            format!("{} API", self.name.trim())
+        } else {
+            group.to_string()
+        }
+    }
 }
 
 /// Which program `RenderPdf` prints with — see `toolbox::pdf`.

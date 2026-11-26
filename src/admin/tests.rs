@@ -346,6 +346,7 @@ fn a_changed_and_an_added_cli_agent() -> Vec<CliAgent> {
 fn a_model() -> ApiModel {
     ApiModel {
         name: "router".to_string(),
+        group: "Router API".to_string(),
         format: crate::agent::api::WireFormat::Openai,
         url: "https://router.invalid/v1/chat/completions".to_string(),
         key_env: "ROUTER_KEY_VARIABLE".to_string(),

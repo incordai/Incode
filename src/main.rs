@@ -459,6 +459,23 @@ fn carry_over_old_state(parsed: &Parsed) -> Vec<PathBuf> {
 /// Run the mode the arguments named, one step per mode. `Some` with the
 /// REPL's config when they named none (`Parsed::Run`), for [`main`] to start;
 /// `None` once the mode ran.
+/// The instruction a `-t` run works: as given, or, for `-t -`, everything on stdin. A program that runs incode as its
+/// model (the Inmem engine, `agents/providers/incode`) sends a prompt of any length this way, past the command line's
+/// limit (32,767 characters on Windows). An empty one is refused rather than run.
+fn task_text(instruction: String, mut stdin: impl std::io::Read) -> anyhow::Result<String> {
+    if instruction.trim() != "-" {
+        return Ok(instruction);
+    }
+    let mut text = String::new();
+    stdin
+        .read_to_string(&mut text)
+        .map_err(|e| anyhow::anyhow!("`-t -` could not read the task from stdin: {e}"))?;
+    if text.trim().is_empty() {
+        anyhow::bail!("`-t -` read no task from stdin");
+    }
+    Ok(text)
+}
+
 fn run_mode(
     parsed: Parsed,
     created_outside: &[PathBuf],
@@ -475,7 +492,7 @@ fn run_mode(
             permission_mode,
         } => run_task_mode(
             &workspace,
-            instruction,
+            task_text(instruction, std::io::stdin().lock())?,
             model,
             format,
             spec_gate,
@@ -1312,6 +1329,16 @@ fn next_value(
 mod tests {
 
     use super::*;
+
+    /// **`-t -` READS THE TASK FROM STDIN**, so a program running incode as its model is not held to the command
+    /// line's length; any other task is taken as given, and an empty stdin is refused.
+    #[test]
+    fn a_dash_task_is_read_from_stdin() {
+        let long = "x".repeat(40_000);
+        assert_eq!(task_text("-".into(), long.as_bytes()).expect("read"), long);
+        assert_eq!(task_text("look around".into(), &b"ignored"[..]).expect("given"), "look around");
+        assert!(task_text("-".into(), &b"  \n"[..]).is_err());
+    }
 
     /// **Reach is repeatable.** A person with three checkouts should not have
     /// to choose which two matter.

@@ -42,6 +42,9 @@ pub(super) struct Pick {
     /// What the agent's backend calls itself may be its command (`agy`)
     /// rather than its catalogue id.
     pub(super) command: String,
+    /// The heading it is listed under (`Claude Code CLI`, the operator's `Anthropic API`, …):
+    /// [`crate::agent::catalogue::Catalogue::listing_of`].
+    pub(super) group: String,
 }
 
 /// What the pickers offer, and what is chosen.
@@ -129,14 +132,20 @@ impl Choices {
 
     /// The options, in the protocol's shape.
     pub(super) fn options(&self) -> Vec<acp::SessionConfigOption> {
-        let agents: Vec<acp::SessionConfigSelectOption> = self
-            .agents
-            .iter()
-            .map(|pick| {
-                acp::SessionConfigSelectOption::new(pick.id.clone(), pick.name.clone())
-                    .description(format!("`{}` in incode's agent catalogue", pick.id))
-            })
-            .collect();
+        // Under their headings, in catalogue order (the owner, 2026-11-26: CLI and API models titled apart).
+        let mut agents: Vec<acp::SessionConfigSelectGroup> = Vec::new();
+        for pick in &self.agents {
+            let option = acp::SessionConfigSelectOption::new(pick.id.clone(), pick.name.clone())
+                .description(format!("`{}` in incode's agent catalogue", pick.id));
+            match agents.iter_mut().find(|group| group.name == pick.group) {
+                Some(group) => group.options.push(option),
+                None => agents.push(acp::SessionConfigSelectGroup::new(
+                    group_id(&pick.group),
+                    pick.group.clone(),
+                    vec![option],
+                )),
+            }
+        }
         let roles: Vec<acp::SessionConfigSelectOption> = self
             .roles
             .iter()
@@ -199,10 +208,23 @@ pub(super) fn opening(
         .usable_chain(None)
         .unwrap_or_default()
         .into_iter()
-        .map(|agent| Pick {
-            id: agent.id,
-            name: agent.display_name,
-            command: agent.command,
+        .map(|agent| {
+            let (group, model) = settings
+                .catalogue
+                .listing_of(&agent.id)
+                .map(|(group, model)| (group.to_string(), model.map(str::to_string)))
+                .unwrap_or_else(|| (format!("{} CLI", agent.display_name), None));
+            // An API agent is named by its model, which is what a person picks it for.
+            let name = match model {
+                Some(model) => format!("{} · {model}", agent.id),
+                None => agent.display_name,
+            };
+            Pick {
+                id: agent.id,
+                name,
+                command: agent.command,
+                group,
+            }
         })
         .collect();
     Choices {
@@ -321,6 +343,16 @@ pub(super) fn report(
     }
 }
 
+/// A heading's id: its words in lower case, joined by `-` (`Claude Code CLI` is `claude-code-cli`).
+fn group_id(title: &str) -> String {
+    title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 fn capitalised(word: &str) -> String {
     let mut chars = word.chars();
     match chars.next() {
@@ -340,11 +372,19 @@ mod tests {
                     id: "claude-code".to_string(),
                     name: "Claude Code".to_string(),
                     command: "claude".to_string(),
+                    group: "Claude Code CLI".to_string(),
                 },
                 Pick {
                     id: "antigravity".to_string(),
                     name: "Antigravity".to_string(),
                     command: "agy".to_string(),
+                    group: "Antigravity CLI".to_string(),
+                },
+                Pick {
+                    id: "anthropic".to_string(),
+                    name: "anthropic · claude-opus-5-5".to_string(),
+                    command: "anthropic".to_string(),
+                    group: "Anthropic API".to_string(),
                 },
             ],
             roles: crate::roles::KNOWN_ROLES
@@ -366,10 +406,15 @@ mod tests {
         assert_eq!(encoded[0]["id"], "agent", "{encoded}");
         assert_eq!(encoded[0]["type"], "select", "{encoded}");
         assert_eq!(encoded[0]["currentValue"], "claude-code", "{encoded}");
-        assert_eq!(
-            encoded[0]["options"][1]["value"], "antigravity",
-            "{encoded}"
-        );
+        // The agents under their headings (the owner, 2026-11-26: CLI and API models titled apart).
+        let groups = &encoded[0]["options"];
+        assert_eq!(groups[0]["name"], "Claude Code CLI", "{encoded}");
+        assert_eq!(groups[0]["group"], "claude-code-cli", "{encoded}");
+        assert_eq!(groups[0]["options"][0]["value"], "claude-code", "{encoded}");
+        assert_eq!(groups[1]["name"], "Antigravity CLI", "{encoded}");
+        assert_eq!(groups[1]["options"][0]["value"], "antigravity", "{encoded}");
+        assert_eq!(groups[2]["name"], "Anthropic API", "{encoded}");
+        assert_eq!(groups[2]["options"][0]["name"], "anthropic · claude-opus-5-5", "{encoded}");
         assert_eq!(encoded[1]["id"], "role", "{encoded}");
         assert_eq!(encoded[1]["currentValue"], "plan", "{encoded}");
         assert_eq!(

@@ -66,6 +66,25 @@ const ESSENTIAL_VARS: &[&str] = &[
     "OS",
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
+    // Without PATHEXT a Windows shell cannot turn `whoami` into `whoami.exe`: every command named without its
+    // extension is "not recognised" (measured live through Watchman's sandbox, 2026-11-26). The rest are where
+    // Windows and its programs keep their own files, read by PowerShell, git and npm. None of them holds a secret.
+    "PATHEXT",
+    "PSMODULEPATH",
+    "PROGRAMDATA",
+    "ALLUSERSPROFILE",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "PUBLIC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "COMPUTERNAME",
+    "USERDOMAIN",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
 ];
 
 /// Developer tool env vars (passed through for builds/tests).
@@ -231,6 +250,15 @@ mod tests {
         assert!(is_allowed("SHELL"));
         assert!(is_allowed("TERM"));
         assert!(is_allowed("USERPROFILE"));
+    }
+
+    /// A Windows shell finds `whoami` as `whoami.exe` only with PATHEXT (measured live, 2026-11-26), and PowerShell,
+    /// git and npm read where Windows keeps its own files.
+    #[test]
+    fn windows_shells_keep_what_they_resolve_commands_by() {
+        for name in ["PATHEXT", "PathExt", "PSModulePath", "ProgramData", "HOMEDRIVE", "COMPUTERNAME"] {
+            assert!(is_allowed(name), "{name}");
+        }
     }
 
     #[test]

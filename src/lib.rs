@@ -27,6 +27,7 @@ pub mod goal;
 pub mod guards;
 pub mod harness;
 pub mod hooks;
+pub mod hosted;
 pub mod identity;
 pub mod instructions;
 pub mod knowledge;

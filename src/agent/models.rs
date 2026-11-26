@@ -324,6 +324,7 @@ mod tests {
     fn model(name: &str, format: WireFormat, url: &str) -> ApiModel {
         ApiModel {
             name: name.to_string(),
+            group: String::new(),
             format,
             url: url.to_string(),
             key_env: "MODEL_KEY_VARIABLE".to_string(),

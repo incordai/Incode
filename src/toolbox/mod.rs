@@ -879,6 +879,10 @@ impl Toolbox {
     /// without a browser that can print — and the desktop's, unless the
     /// operator switched the desktop on.
     fn offered(&self, name: &str) -> bool {
+        // Run by Watchman, its browser stands in for Incode's own web tools (`crate::hosted`).
+        if crate::hosted::tool_replaced(name) {
+            return false;
+        }
         match name {
             CONVERT_DOCUMENT => self.soffice().is_some(),
             SCREENSHOT => self.browser().is_some(),

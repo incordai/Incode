@@ -889,6 +889,12 @@ fn server_specs(servers: &[acp::McpServer]) -> (Vec<crate::toolbox::ServerSpec>,
             ),
         }
     }
+    // Run by Watchman: its browser joins the session's servers (`crate::hosted`), unless the client named one already.
+    if let Some(browser) = crate::hosted::browser_server() {
+        if !specs.iter().any(|spec| spec.name == browser.name) {
+            specs.push(browser);
+        }
+    }
     (specs, said)
 }
 

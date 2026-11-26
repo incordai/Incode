@@ -114,10 +114,12 @@ fn a_picked_agent_serves_the_next_turn_of_this_session() {
     let agent = option(&opened["configOptions"], "agent");
     assert_eq!(agent["type"], "select", "{agent}");
     assert_eq!(agent["currentValue"], "claude-code", "{agent}");
+    // Grouped under their headings; each agent once, in catalogue order.
     let offered: Vec<&str> = agent["options"]
         .as_array()
-        .expect("options")
+        .expect("groups")
         .iter()
+        .flat_map(|group| group["options"].as_array().expect("options").iter())
         .filter_map(|o| o["value"].as_str())
         .collect();
     assert_eq!(offered, ["claude-code", "codex"], "{agent}");

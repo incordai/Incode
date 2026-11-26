@@ -61,7 +61,7 @@ const OFFERED: [&str; 16] = [
 /// the operator's own commands. A custom command is not run here — it is
 /// expanded into the turn's prompt by the caller, as the REPL does.
 pub(crate) fn available(custom: &Registry) -> Vec<acp::AvailableCommand> {
-    let builtin = OFFERED.iter().filter_map(|name| {
+    let builtin = offered().filter_map(|name| {
         let (entry, description) = COMMANDS
             .iter()
             .find(|(entry, _)| slash_commands::command_name(entry).get(1..) == Some(*name))?;
@@ -166,13 +166,19 @@ pub(crate) fn run(
     })
 }
 
+/// The built-ins offered here: all of [`OFFERED`], less those Watchman's own features replace when it runs this
+/// Incode ([`crate::hosted::command_offered`]: the orchestrator, worktrees and undo are Watchman's).
+fn offered() -> impl Iterator<Item = &'static &'static str> {
+    OFFERED
+        .iter()
+        .filter(|name| crate::hosted::command_offered(name))
+}
+
 /// Whether the command a line starts with is one offered here.
 fn is_offered(line: &str) -> bool {
     let word = line.split_whitespace().next().unwrap_or_default();
     word.strip_prefix('/').is_some_and(|name| {
-        OFFERED
-            .iter()
-            .any(|offered| offered.eq_ignore_ascii_case(name))
+        offered().any(|offered| offered.eq_ignore_ascii_case(name))
     })
 }
 
@@ -181,7 +187,10 @@ fn not_offered(typed: &str) {
     let word = typed.split_whitespace().next().unwrap_or(typed);
     crate::cli::render::print_error(&format!(
         "{word} is not a command offered here. Offered: {}",
-        OFFERED.map(|name| format!("/{name}")).join(", ")
+        offered()
+            .map(|name| format!("/{name}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     ));
 }
 

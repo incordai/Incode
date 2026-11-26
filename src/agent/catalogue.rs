@@ -98,6 +98,9 @@ struct Entry {
     kind: Kind,
     /// A local agent's version, or an API agent's model.
     detail: Option<String>,
+    /// The heading a client lists it under: `<name> CLI` for a local agent, an API model's `group`
+    /// ([`ApiModel::group_title`]), `<provider> API` for a provider's agents.
+    group: String,
     status: Status,
 }
 
@@ -268,6 +271,20 @@ impl Catalogue {
         (ids(usable), ids(unusable))
     }
 
+    /// The heading the agent `id` is listed under and the model an API agent asks for
+    /// (`acp_agent/config.rs`, the owner, 2026-11-26: Claude Code CLI, Anthropic API, Manthan, … as titles in the
+    /// app's list). `None` for an id the catalogue does not hold.
+    #[must_use]
+    pub fn listing_of(&self, id: &str) -> Option<(&str, Option<&str>)> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id.eq_ignore_ascii_case(id))
+            .map(|entry| {
+                let model = (entry.kind == Kind::Api).then_some(entry.detail.as_deref()).flatten();
+                (entry.group.as_str(), model)
+            })
+    }
+
     /// Every usable agent, in the order to try them.
     ///
     /// The one asked for first when it is usable; then every usable local
@@ -413,12 +430,24 @@ fn joined(notes: Vec<String>) -> Option<String> {
     (!notes.is_empty()).then(|| notes.join("; "))
 }
 
+/// A local agent's heading: `<name> CLI`, or its name as it is when it already says so (`Codex CLI`, never
+/// `Codex CLI CLI`: measured live, 2026-11-26).
+fn cli_heading(name: &str) -> String {
+    let name = name.trim();
+    if name.to_ascii_lowercase().ends_with(" cli") {
+        name.to_string()
+    } else {
+        format!("{name} CLI")
+    }
+}
+
 fn local_entry(agent: &DetectedAgent) -> Entry {
     Entry {
         id: agent.id.clone(),
         name: agent.display_name.clone(),
         kind: Kind::Local,
         detail: agent.version.clone(),
+        group: cli_heading(&agent.display_name),
         status: if agent.is_drivable() {
             Status::Usable(agent.clone())
         } else {
@@ -466,6 +495,7 @@ fn model_entry(
         name: format!("api model ({})", model.format.as_str()),
         kind: Kind::Api,
         detail: Some(model.model.trim().to_string()).filter(|m| !m.is_empty()),
+        group: model.group_title(),
         status,
     }
 }
@@ -488,6 +518,7 @@ fn provider_entries(
             name: "provider".to_string(),
             kind: Kind::Api,
             detail: None,
+            group: format!("{name} API"),
             status: Status::Unusable(why),
         }]
     };
@@ -542,6 +573,7 @@ fn provider_entries(
                 name: agent.name.unwrap_or_else(|| agent.id.clone()),
                 kind: Kind::Api,
                 detail: agent.model,
+                group: format!("{name} API"),
                 status,
             }
         })
@@ -824,6 +856,31 @@ mod tests {
         assert_eq!(chain, vec!["claude-code", CODEX, "service"]);
     }
 
+    /// **EACH AGENT IS LISTED UNDER ITS HEADING** (the owner, 2026-11-26: CLI and API models titled apart in the app):
+    /// a CLI as `<name> CLI`, an API model under the operator's `group`, else `<name> API`, with the model it asks for.
+    #[test]
+    fn each_agent_is_listed_under_its_heading_with_an_api_agents_model() {
+        let titled = ApiModel {
+            group: "Anthropic API".to_string(),
+            ..api_model("anthropic")
+        };
+        let catalogue = Catalogue::assemble_with(
+            vec![local("claude-code", Protocol::ClaudeStreamJson)],
+            &[],
+            &[titled, api_model("router")],
+            &env_of(&[("MODEL_KEY", "k")]),
+            &no_network,
+        );
+        let local_title = catalogue.listing_of("claude-code").map(|(group, _)| group.to_string());
+        assert!(local_title.as_deref().is_some_and(|t| t.ends_with(" CLI")), "{local_title:?}");
+        assert_eq!(catalogue.listing_of("claude-code").map(|(_, model)| model), Some(None));
+        assert_eq!(catalogue.listing_of("anthropic"), Some(("Anthropic API", Some("some-model"))));
+        assert_eq!(catalogue.listing_of("router"), Some(("router API", Some("some-model"))));
+        assert_eq!(catalogue.listing_of("nobody"), None);
+        assert_eq!(cli_heading("Codex CLI"), "Codex CLI");
+        assert_eq!(cli_heading("Claude Code"), "Claude Code CLI");
+    }
+
     /// A configured model leads when it is ASKED for, and when nothing local
     /// can.
     #[test]
@@ -1008,6 +1065,7 @@ mod tests {
     fn a_configured_model_is_listed_and_a_clashing_name_is_refused() {
         let model = |name: &str| ApiModel {
             name: name.to_string(),
+            group: String::new(),
             format: crate::agent::api::WireFormat::Openai,
             url: "https://models.invalid/v1/chat/completions".to_string(),
             key_env: "MODEL_KEY".to_string(),
