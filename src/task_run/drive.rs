@@ -67,6 +67,19 @@ enum Candidate {
     Cli(crate::agent::registry::DetectedAgent),
 }
 
+/// `candidates` with the API standbys `apis` right after the lead, ahead of every agent CLI; a route already among the
+/// candidates moves there rather than being tried twice. Nothing changes when `apis` is empty. Pure.
+fn apis_after_lead(candidates: Vec<Candidate>, apis: Vec<crate::agent::api::Settings>) -> Vec<Candidate> {
+    if apis.is_empty() {
+        return candidates;
+    }
+    let mut rest = candidates.into_iter();
+    let Some(lead) = rest.next() else { return Vec::new() };
+    let is_standby = |c: &Candidate| matches!(c, Candidate::Api(s) if apis.iter().any(|a| a.route == s.route && a.model == s.model));
+    let others: Vec<Candidate> = rest.filter(|c| !is_standby(c)).collect();
+    std::iter::once(lead).chain(apis.into_iter().map(Candidate::Api)).chain(others).collect()
+}
+
 impl Candidate {
     /// One catalogue for both routes: the chosen agent first, then every
     /// usable local agent, then a usable API. Setting the API variables no
@@ -76,7 +89,7 @@ impl Candidate {
         let chain =
             crate::agent::catalogue::Catalogue::gather(&crate::admin::AdminConfig::load_default())
                 .usable_chain(crate::agent::registry::preferred_agent().as_deref())?;
-        Ok(chain
+        let candidates: Vec<Candidate> = chain
             .into_iter()
             .map(
                 |agent| match crate::agent::models::settings_for(&agent.id) {
@@ -84,7 +97,14 @@ impl Candidate {
                     None => Candidate::Cli(agent),
                 },
             )
-            .collect())
+            .collect();
+        // A run led by an API route falls back to another API first (`api_fallback`, then every other keyed API
+        // route), then to the agent CLIs (the owner, 2026-11-27).
+        let apis = match candidates.first() {
+            Some(Candidate::Api(lead)) => crate::agent::models::api_standby(&lead.route, &lead.model),
+            _ => Vec::new(),
+        };
+        Ok(apis_after_lead(candidates, apis))
     }
 
     /// The agent as the report names it.

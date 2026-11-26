@@ -381,6 +381,14 @@ pub struct AdminConfig {
     /// [`crate::agent::folding::DEFAULT_FOLD_AT_PERCENT`]; 0 never folds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_fold_at_percent: Option<u64>,
+    /// Where a turn on an API route goes when that route fails (no balance, a
+    /// refused key, the service down), before any agent CLI: each an API
+    /// route's name, or `<route>::<model>` for one of its models (a router's
+    /// free one), in order; every other usable API route follows, then the
+    /// CLIs ([`crate::agent::models::api_standby`]). Empty: the other API
+    /// routes, then the CLIs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_fallback: Vec<String>,
 }
 
 mod entries;

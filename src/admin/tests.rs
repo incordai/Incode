@@ -480,6 +480,7 @@ fn settings_round_trip_through_the_file() {
         // Telemetry the owner turned on must stay on.
         telemetry: Some(true),
         cli_fold_at_percent: Some(60),
+        api_fallback: vec!["router::free/model:free".to_string()],
     };
     admin.save(dir.path()).expect("saves");
 

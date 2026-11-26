@@ -775,11 +775,19 @@ fn standby_agents(
     guards: &crate::guards::Guards,
     system_prompt: &[String],
 ) -> Vec<Box<dyn crate::agent::AgentBackend>> {
-    let standby: Vec<Box<dyn crate::agent::AgentBackend>> = fleet
-        .agents()
-        .iter()
-        .filter(|a| a.id != lead.id)
-        .map(|other| run_backend(workspace, &other.id, &other.command, guards, system_prompt))
+    // A lead on an API route falls back to another API first (`api_fallback`, then every other keyed API route), then
+    // to the agent CLIs (the owner, 2026-11-27).
+    let lead_model = crate::agent::models::settings_for(&lead.id).map(|s| s.model);
+    let apis = lead_model.into_iter().flat_map(|model| crate::agent::models::api_standby(&lead.id, &model));
+    let standby: Vec<Box<dyn crate::agent::AgentBackend>> = apis
+        .map(|settings| crate::cli::api_backend(settings, workspace, system_prompt, true))
+        .chain(
+            fleet
+                .agents()
+                .iter()
+                .filter(|a| a.id != lead.id)
+                .map(|other| run_backend(workspace, &other.id, &other.command, guards, system_prompt)),
+        )
         .collect();
     if !standby.is_empty() {
         render::print_info(&format!(

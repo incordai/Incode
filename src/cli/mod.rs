@@ -285,27 +285,7 @@ pub(crate) fn route_backend(
     filter_env: bool,
 ) -> Box<dyn crate::agent::AgentBackend> {
     match crate::agent::models::settings_for(agent_id) {
-        Some(settings) => Box::new(
-            crate::agent::api::ApiBackend::new(
-                settings,
-                workspace,
-                // The same project context the CLI gets, as the standing
-                // instructions rather than repeated on every turn.
-                &system_prompt.join("\n\n"),
-                filter_env,
-            )
-            // The memory engine's guard, asked before each of the harness's own
-            // tools runs, and the operator's own commands around each.
-            .with_engine(crate::hooks::engine::Engine::locate())
-            .with_code_edits(crate::toolbox::CodeEdits::locate())
-            .with_operator_hooks(crate::hooks::HookRunner::from_settings())
-            .with_sandbox(sandbox_for(permission_mode_from_env()))
-            .with_desktop(desktop_setup_for(
-                desktop_enabled_from_env(),
-                std::env::current_exe().ok(),
-                workspace,
-            )),
-        ),
+        Some(settings) => api_backend(settings, workspace, system_prompt, filter_env),
         // An agent CLI's context is incode's to keep, folded once it grows (the owner, 2026-11-27).
         None => Box::new(crate::agent::folding::FoldingCli::from_settings(run_backend(
             workspace,
@@ -315,6 +295,37 @@ pub(crate) fn route_backend(
             system_prompt,
         ))),
     }
+}
+
+/// The backend for an API route: the session's lead, or a standby a failed one falls back to
+/// ([`crate::agent::models::api_standby`]).
+pub(crate) fn api_backend(
+    settings: crate::agent::api::Settings,
+    workspace: &Path,
+    system_prompt: &[String],
+    filter_env: bool,
+) -> Box<dyn crate::agent::AgentBackend> {
+    Box::new(
+        crate::agent::api::ApiBackend::new(
+            settings,
+            workspace,
+            // The same project context the CLI gets, as the standing
+            // instructions rather than repeated on every turn.
+            &system_prompt.join("\n\n"),
+            filter_env,
+        )
+        // The memory engine's guard, asked before each of the harness's own
+        // tools runs, and the operator's own commands around each.
+        .with_engine(crate::hooks::engine::Engine::locate())
+        .with_code_edits(crate::toolbox::CodeEdits::locate())
+        .with_operator_hooks(crate::hooks::HookRunner::from_settings())
+        .with_sandbox(sandbox_for(permission_mode_from_env()))
+        .with_desktop(desktop_setup_for(
+            desktop_enabled_from_env(),
+            std::env::current_exe().ok(),
+            workspace,
+        )),
+    )
 }
 
 pub(crate) fn run_backend(

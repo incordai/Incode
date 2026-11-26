@@ -343,6 +343,50 @@ pub(crate) fn settings_in(
     provider_settings(provider, agent, env).ok()
 }
 
+/// WHERE A FAILED API TURN GOES BEFORE ANY CLI (the owner, 2026-11-27: "when an API fails, fall back to another API, or
+/// to a free API model the user selected", seen when two services had no balance left and the turn went silently to a
+/// CLI): admin.json `api_fallback` in order, each a route or `<route>::<model>` (its model pinned), then
+/// every other API route whose key is set, each on its own model. The lead route on its own model is never its own
+/// fallback. Read by `cli::prepare` (a session's standby) and `task_run::drive` (a run's chain).
+#[must_use]
+pub fn api_standby(lead: &str, lead_model: &str) -> Vec<Settings> {
+    api_standby_in(lead, lead_model, &AdminConfig::load_default(), &super::api::non_empty)
+}
+
+/// [`api_standby`], from given inputs. Pure.
+pub(crate) fn api_standby_in(
+    lead: &str,
+    lead_model: &str,
+    admin: &AdminConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Settings> {
+    let mut out: Vec<Settings> = Vec::new();
+    let mut take = |settings: Settings| {
+        let is_lead = settings.route.eq_ignore_ascii_case(lead.trim()) && settings.model == lead_model.trim();
+        let seen = out.iter().any(|s| s.route.eq_ignore_ascii_case(&settings.route) && s.model == settings.model);
+        if !is_lead && !seen {
+            out.push(settings);
+        }
+    };
+    for entry in admin.api_fallback.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+        let (route, model) = entry.split_once("::").map_or((entry, ""), |(r, m)| (r.trim(), m.trim()));
+        if let Some(mut settings) = settings_in(route, admin, env) {
+            if !model.is_empty() {
+                settings.model = model.to_string();
+            }
+            take(settings);
+        }
+    }
+    for model in &admin.api_models {
+        if !model.name.trim().eq_ignore_ascii_case(lead.trim()) {
+            if let Some(settings) = settings_in(&model.name, admin, env) {
+                take(settings);
+            }
+        }
+    }
+    out
+}
+
 /// Whether `id` names a route over an API rather than an installed CLI.
 ///
 /// Such a route holds its conversation in this process: there is no session
@@ -728,5 +772,53 @@ mod no_vendor_in_source {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod api_fallback_tests {
+    use super::*;
+    use crate::admin::ApiModel;
+
+    fn route(name: &str, key_env: &str) -> ApiModel {
+        ApiModel {
+            name: name.to_string(),
+            url: format!("https://{name}.invalid/v1/chat/completions"),
+            format: WireFormat::Openai,
+            key_env: key_env.to_string(),
+            model: "its-model".to_string(),
+            ..ApiModel::default()
+        }
+    }
+
+    /// **A FAILED API TURN GOES TO ANOTHER API FIRST** (the owner, 2026-11-27): the operator's `api_fallback` in order,
+    /// a pinned model kept (a router's free one), then every other API route whose key is set, each on its own model;
+    /// never the lead on its own model, never a route without its key, never one twice.
+    #[test]
+    fn a_failed_api_turn_goes_to_the_chosen_fallback_then_the_other_apis() {
+        let admin = AdminConfig {
+            api_models: vec![route("paid", "PAID_KEY"), route("router", "ROUTER_KEY"), route("unkeyed", "NO_KEY")],
+            api_fallback: vec![
+                "router::free/model:free".to_string(),
+                "paid".to_string(),
+                "router::free/model:free".to_string(),
+                "unkeyed".to_string(),
+            ],
+            ..AdminConfig::default()
+        };
+        let env = |name: &str| matches!(name, "PAID_KEY" | "ROUTER_KEY").then(|| "k".to_string());
+        let standby: Vec<(String, String)> =
+            api_standby_in("paid", "its-model", &admin, &env).into_iter().map(|s| (s.route, s.model)).collect();
+        assert_eq!(
+            standby,
+            [
+                ("router".to_string(), "free/model:free".to_string()),
+                ("router".to_string(), "its-model".to_string()),
+            ]
+        );
+        // No fallback set: every other keyed API route.
+        let plain = AdminConfig { api_fallback: Vec::new(), ..admin };
+        let routes: Vec<String> = api_standby_in("paid", "its-model", &plain, &env).into_iter().map(|s| s.route).collect();
+        assert_eq!(routes, ["router"]);
     }
 }
