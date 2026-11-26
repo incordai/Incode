@@ -1080,6 +1080,7 @@ mod tests {
             cache_ttl: None,
             cache_marks_for: Vec::new(),
             session_field: None,
+            keep_tool_turns: None,
             auth: None,
             api_version: None,
             context_window: None,

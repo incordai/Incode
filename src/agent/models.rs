@@ -99,6 +99,10 @@ pub fn model_settings(
             .filter(|p| !p.is_empty())
             .collect(),
         session_field: model.session_field.as_deref().map(str::trim).unwrap_or("").to_string(),
+        // Zero is meaningful here — never fold — so it is taken as given.
+        keep_tool_turns: model
+            .keep_tool_turns
+            .unwrap_or(super::api::DEFAULT_KEEP_TOOL_TURNS),
         api_version: model
             .api_version
             .as_deref()
@@ -347,6 +351,7 @@ mod tests {
             cache_ttl: None,
             cache_marks_for: Vec::new(),
             session_field: None,
+            keep_tool_turns: None,
             auth: None,
             api_version: None,
             context_window: None,

@@ -135,6 +135,12 @@ pub struct ApiModel {
     /// holds it. Unset sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_field: Option<String>,
+    /// How many of the latest turns, the one under way included, keep their
+    /// tool calls whole; the ones before keep only their words and their tools'
+    /// names, the host keeping the full record. Unset is
+    /// [`crate::agent::api::DEFAULT_KEEP_TOOL_TURNS`]; 0 never folds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_tool_turns: Option<usize>,
     /// Which header carries the key: `x-api-key` or `bearer`. Unset is the
     /// format's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]

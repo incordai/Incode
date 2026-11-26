@@ -105,6 +105,12 @@ pub const DEFAULT_MAX_STEPS: usize = 40;
 /// entry says otherwise (`max_tokens`).
 pub const DEFAULT_MAX_TOKENS: u64 = 8_192;
 
+/// The latest turns that keep their tool calls whole, the one under way
+/// included, unless the route's entry says otherwise (`keep_tool_turns`): the
+/// ones before keep only their words and their tools' names
+/// ([`super::compact::fold_tool_turns`]).
+pub const DEFAULT_KEEP_TOOL_TURNS: usize = 1;
+
 /// How long one request may take, in seconds, unless the route's entry says
 /// otherwise (`timeout_secs`).
 ///
@@ -234,6 +240,9 @@ pub struct Settings {
     pub cache_marks_for: Vec<String>,
     /// The chat format's body field for the session's id; blank sends none.
     pub session_field: String,
+    /// The latest turns that keep their tool calls whole; 0 never folds
+    /// ([`super::compact::fold_tool_turns`]).
+    pub keep_tool_turns: usize,
     /// The version header the messages format sends; unused by the other.
     pub api_version: String,
     /// The catalogue id this route is chosen by: a configured model's name,
@@ -263,6 +272,7 @@ impl Default for Settings {
             cache_ttl: String::new(),
             cache_marks_for: Vec::new(),
             session_field: String::new(),
+            keep_tool_turns: DEFAULT_KEEP_TOOL_TURNS,
             api_version: DEFAULT_API_VERSION.to_string(),
             route: String::new(),
             context_window: super::compact::DEFAULT_CONTEXT_WINDOW,
@@ -1035,6 +1045,13 @@ impl ApiBackend {
         }
         let images = std::mem::take(&mut self.images);
         self.messages.push(user_prompt(prompt, &images));
+        // The turns before this one keep their words and their tools' names,
+        // not the calls (the owner, 2026-11-27). At a turn's start, never inside
+        // it, where every request reads the conversation back from the cache.
+        let folded = super::compact::fold_tool_turns(&mut self.messages, self.settings.keep_tool_turns);
+        if folded > 0 {
+            crate::trace!("api", "folded the tool calls of {folded} finished turn(s) out of the context");
+        }
 
         let definitions = self.tools.definitions();
         let max_steps = self.settings.max_steps;

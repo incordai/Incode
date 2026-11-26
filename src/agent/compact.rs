@@ -155,6 +155,93 @@ pub fn split_point(messages: &[Value], keep_turns: usize) -> Option<usize> {
     (half..messages.len()).find(|&i| is_cut_point(messages, i))
 }
 
+/// TOOL CALLS STAY OUT OF THE CONTEXT ONCE THEIR TURN IS DONE (the owner, 2026-11-27: "the AI
+/// uses tools, but the context only saves the tool's name, not the full call"; the host keeps the
+/// whole record; thinking is never kept, [`super::api::assistant_message`]).
+///
+/// Every turn before the last `keep_turns` is folded to its prompt and ONE answer: the model's own
+/// words of that turn, then a line naming the tools it used (`[tools used: Read, Edit]`). Each
+/// call's input and every result are gone. Inside a turn its calls stay whole — the service needs
+/// each call answered by its result, and the model works from them. Folding the turn that just
+/// ended leaves the turns before it exactly as they were sent, so the prompt cache still holds them
+/// and only the short fold is written. Returns how many turns were folded; `keep_turns` 0 never folds.
+pub fn fold_tool_turns(messages: &mut Vec<Value>, keep_turns: usize) -> usize {
+    if keep_turns == 0 {
+        return 0;
+    }
+    let prompts: Vec<usize> = (0..messages.len()).filter(|&i| is_prompt(&messages[i])).collect();
+    if prompts.len() <= keep_turns {
+        return 0;
+    }
+    let cut = prompts[prompts.len() - keep_turns];
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut folded = 0;
+    let mut index = 0;
+    while index < cut {
+        let message = &messages[index];
+        let end = (index + 1..cut).find(|&i| is_prompt(&messages[i])).unwrap_or(cut);
+        let turn = &messages[index + 1..end];
+        let has_tools = turn.iter().any(|m| is_tool_results(m) || calls_tools(m));
+        out.push(message.clone());
+        if has_tools {
+            out.push(folded_answer(turn));
+            folded += 1;
+        } else {
+            out.extend(turn.iter().cloned());
+        }
+        index = end;
+    }
+    if folded == 0 {
+        return 0;
+    }
+    out.extend(messages.drain(cut..));
+    *messages = out;
+    folded
+}
+
+/// An assistant message that asks for a tool.
+fn calls_tools(message: &Value) -> bool {
+    role(message) == "assistant" && blocks_of(message).any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+}
+
+fn blocks_of(message: &Value) -> impl Iterator<Item = &Value> {
+    message.get("content").and_then(Value::as_array).into_iter().flatten()
+}
+
+/// One turn's answers as one: its text, then the tools it used by name, each once, in order.
+fn folded_answer(turn: &[Value]) -> Value {
+    let mut text: Vec<String> = Vec::new();
+    let mut tools: Vec<String> = Vec::new();
+    for message in turn.iter().filter(|m| role(m) == "assistant") {
+        match message.get("content") {
+            Some(Value::String(s)) if !s.trim().is_empty() => text.push(s.trim().to_string()),
+            _ => {
+                for block in blocks_of(message) {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = block.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+                                text.push(t.trim().to_string());
+                            }
+                        }
+                        Some("tool_use") => {
+                            if let Some(name) = block.get("name").and_then(Value::as_str) {
+                                if !tools.iter().any(|t| t == name) {
+                                    tools.push(name.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if !tools.is_empty() {
+        text.push(format!("[tools used: {}]", tools.join(", ")));
+    }
+    json!({"role": "assistant", "content": [{"type": "text", "text": text.join("\n\n")}]})
+}
+
 /// The conversation after compaction: the summary, then what was kept.
 #[must_use]
 pub fn rebuild(summary: &str, kept: Vec<Value>) -> Vec<Value> {
@@ -304,6 +391,49 @@ mod tests {
         json!({"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": id, "content": "fn main() {}", "is_error": false},
         ]})
+    }
+
+    /// **A DONE TURN KEEPS ONLY ITS WORDS AND ITS TOOLS' NAMES** (the owner,
+    /// 2026-11-27): its calls' inputs and results leave the context; the turn
+    /// under way keeps its calls whole; a turn without tools, and one already
+    /// folded, are left exactly as they were sent, so the cache still holds them.
+    #[test]
+    fn a_done_turn_keeps_only_its_words_and_its_tools_names() {
+        let mut messages = vec![
+            prompt("one"),
+            calls("a"),
+            answers("a"),
+            calls("a2"),
+            answers("a2"),
+            says("done one"),
+            prompt("chat only"),
+            says("sure"),
+            prompt("three"),
+            calls("c"),
+            answers("c"),
+        ];
+        let before = messages.clone();
+        assert_eq!(fold_tool_turns(&mut messages, 0), 0, "zero never folds");
+        assert_eq!(messages, before);
+
+        assert_eq!(fold_tool_turns(&mut messages, 1), 1);
+        assert_eq!(messages.len(), 2 + 2 + 3, "turn one folds to its prompt and one answer");
+        assert_eq!(messages[0], before[0]);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(
+            messages[1]["content"][0]["text"],
+            "looking\n\nlooking\n\ndone one\n\n[tools used: Read]",
+            "its words, then each tool once by name"
+        );
+        assert!(!messages[1].to_string().contains("a.rs"), "no call's input is kept");
+        assert!(!messages[1].to_string().contains("fn main"), "no result is kept");
+        assert_eq!(messages[2..4], before[6..8], "a turn without tools is as it was");
+        assert_eq!(messages[4..], before[8..], "the turn under way keeps its calls");
+        assert!(pairs_intact(&messages));
+
+        let once = messages.clone();
+        assert_eq!(fold_tool_turns(&mut messages, 1), 0, "a folded turn is not folded again");
+        assert_eq!(messages, once);
     }
 
     /// Every `tool_use` in `messages` is answered by the very next message,
