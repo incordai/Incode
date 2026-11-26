@@ -148,6 +148,49 @@ pub(super) struct Presenter {
     who: Arc<Mutex<Who>>,
     /// A worker streamed its text: its whole-block copy is not shown again.
     saw_deltas: bool,
+    /// The turn's tokens so far, every request of it added up.
+    spent: Spent,
+    /// The window as last reported, `(used, size)`.
+    window: Option<(u64, u64)>,
+}
+
+/// A turn's tokens, every request of it added up: what the client prices the
+/// turn by and reads its cache hits from. On an API route the cache is
+/// incode's to keep, so this is where the client sees whether it held.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Spent {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+impl Spent {
+    fn add(&mut self, input: u32, output: u32, cache_write: u32, cache_read: u32) {
+        self.input += u64::from(input);
+        self.output += u64::from(output);
+        self.cache_write += u64::from(cache_write);
+        self.cache_read += u64::from(cache_read);
+    }
+
+    /// `_meta.incode.usage` of a usage update, as the client reads a turn's
+    /// tokens; `None` before any request of the turn reported.
+    fn meta(&self) -> Option<acp::Meta> {
+        if *self == Self::default() {
+            return None;
+        }
+        let mut outer = acp::Meta::new();
+        outer.insert(
+            "incode".to_string(),
+            json!({"usage": {
+                "inputTokens": self.input,
+                "outputTokens": self.output,
+                "cacheReadTokens": self.cache_read,
+                "cacheWriteTokens": self.cache_write,
+            }}),
+        );
+        Some(outer)
+    }
 }
 
 impl Presenter {
@@ -191,9 +234,26 @@ impl Presenter {
                 )]
             }
             AgentEvent::Context { used, size } if self.voice == Voice::Session => {
-                vec![acp::SessionUpdate::UsageUpdate(acp::UsageUpdate::new(
-                    *used, *size,
-                ))]
+                self.window = Some((*used, *size));
+                vec![acp::SessionUpdate::UsageUpdate(
+                    acp::UsageUpdate::new(*used, *size).meta(self.spent.meta()),
+                )]
+            }
+            // The turn's tokens so far go with the window as last reported; a
+            // route that reports the window after its tokens sends them then.
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cache_creation_tokens,
+                cache_read_tokens,
+            } if self.voice == Voice::Session => {
+                self.spent.add(*input_tokens, *output_tokens, *cache_creation_tokens, *cache_read_tokens);
+                match self.window {
+                    Some((used, size)) => vec![acp::SessionUpdate::UsageUpdate(
+                        acp::UsageUpdate::new(used, size).meta(self.spent.meta()),
+                    )],
+                    None => Vec::new(),
+                }
             }
             AgentEvent::TextDelta(text) if self.voice == Voice::Worker => {
                 self.saw_deltas = true;
@@ -262,6 +322,8 @@ impl SessionWatch {
             notes: Arc::clone(&self.notes),
             who: Arc::clone(&self.who),
             saw_deltas: false,
+            spent: Spent::default(),
+            window: None,
         }
     }
 
@@ -403,7 +465,54 @@ mod tests {
             notes: Arc::default(),
             who: Arc::default(),
             saw_deltas: false,
+            spent: Spent::default(),
+            window: None,
         }
+    }
+
+    /// **A TURN'S TOKENS REACH THE CLIENT WITH THE WINDOW** (the owner,
+    /// 2026-11-27: on an API route the cache is incode's to keep, and Watchman
+    /// must see whether it held): every request of the turn added up, in
+    /// `_meta.incode.usage` of the usage update, whichever of the window and
+    /// the tokens a route reports first; a worker's are not the session's.
+    #[test]
+    fn a_turns_tokens_and_cache_reach_the_client_with_the_window() {
+        let ws = tempfile::tempdir().expect("ws");
+        let usage = |input, output, write, read| AgentEvent::Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_creation_tokens: write,
+            cache_read_tokens: read,
+        };
+        let sent = |shows: &mut Presenter, event: &AgentEvent| -> Vec<Value> {
+            shows
+                .updates(event, &|_| Before::Unknown)
+                .iter()
+                .map(|u| serde_json::to_value(u).expect("json"))
+                .collect()
+        };
+
+        let mut shows = presenter(Voice::Session, ws.path());
+        // Tokens before any window: held, nothing sent yet.
+        assert!(sent(&mut shows, &usage(100, 10, 2_000, 0)).is_empty());
+        let first = sent(&mut shows, &AgentEvent::Context { used: 2_110, size: 200_000 });
+        assert_eq!(first.len(), 1, "{first:#?}");
+        assert_eq!(first[0]["sessionUpdate"], "usage_update");
+        assert_eq!(first[0]["used"], 2_110);
+        assert_eq!(first[0]["_meta"]["incode"]["usage"]["cacheWriteTokens"], 2_000);
+        // The second request of the turn reads the prefix back: the totals add up.
+        let second = sent(&mut shows, &usage(50, 20, 30, 2_000));
+        assert_eq!(second.len(), 1, "{second:#?}");
+        assert_eq!(second[0]["used"], 2_110, "the window as last reported");
+        let totals = &second[0]["_meta"]["incode"]["usage"];
+        assert_eq!(totals["inputTokens"], 150);
+        assert_eq!(totals["outputTokens"], 30);
+        assert_eq!(totals["cacheWriteTokens"], 2_030);
+        assert_eq!(totals["cacheReadTokens"], 2_000);
+
+        let mut worker = presenter(Voice::Worker, ws.path());
+        assert!(sent(&mut worker, &AgentEvent::Context { used: 1, size: 2 }).is_empty());
+        assert!(sent(&mut worker, &usage(1, 1, 1, 1)).is_empty());
     }
 
     /// **incode's NOTICE IS A THOUGHT**, for the session's own turn and for

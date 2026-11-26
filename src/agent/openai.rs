@@ -58,6 +58,32 @@ pub fn request(body: &Value) -> Value {
     out
 }
 
+/// A chat-completions request with its cache marked, for a model that caches
+/// only what is marked (a router serving such a vendor documents it): the
+/// request-wide mark, which the service places on the newest block it can
+/// cache and so moves along as the conversation grows, and a mark on the
+/// system prompt, the prefix every request shares. Two of the four marks a
+/// request may carry, each with the same lifetime. Pure.
+#[must_use]
+pub fn with_cache_marks(body: &Value, ttl: &str) -> Value {
+    let mark = super::api::cache_mark(ttl);
+    let mut out = body.clone();
+    out["cache_control"] = mark.clone();
+    if let Some(system) = out
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .and_then(|messages| messages.first_mut())
+        .filter(|first| first.get("role").and_then(Value::as_str) == Some("system"))
+    {
+        if let Some(text) = system.get("content").and_then(Value::as_str).map(str::to_string) {
+            if !text.is_empty() {
+                system["content"] = json!([{"type": "text", "text": text, "cache_control": mark}]);
+            }
+        }
+    }
+    out
+}
+
 /// One tool definition as a chat-completions function.
 fn tool_out(tool: &Value) -> Value {
     json!({
@@ -267,19 +293,25 @@ fn to_messages_shape(completion: &Value) -> Result<Value, String> {
     let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
     // A chat completion counts cached prompt tokens INSIDE the prompt count;
     // the messages shape counts them apart, so they are taken out once here.
-    let cached = usage
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    // A router that writes a cache where marked reports what it wrote beside
+    // what it read (`cache_write_tokens`), also inside the prompt count.
+    let detail = |key: &str| {
+        usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let cached = detail("cached_tokens");
+    let written = detail("cache_write_tokens");
     Ok(json!({
         "content": blocks,
         "stop_reason": stop_reason,
         "model": completion.get("model").cloned().unwrap_or(json!("")),
         "usage": {
-            "input_tokens": count("prompt_tokens").saturating_sub(cached),
+            "input_tokens": count("prompt_tokens").saturating_sub(cached).saturating_sub(written),
             "output_tokens": count("completion_tokens"),
-            "cache_creation_input_tokens": 0,
+            "cache_creation_input_tokens": written,
             "cache_read_input_tokens": cached,
         }
     }))

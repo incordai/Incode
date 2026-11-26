@@ -128,8 +128,8 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
 ///
 /// Pure, so the shape is tested without a network. A string system prompt or
 /// message is turned into one text block, which is the same request.
-fn with_cache_marks(body: &Value) -> Value {
-    let mark = || json!({"type": "ephemeral"});
+fn with_cache_marks(body: &Value, ttl: &str) -> Value {
+    let mark = || cache_mark(ttl);
     let mut out = body.clone();
     if let Some(last) = out
         .get_mut("tools")
@@ -164,6 +164,18 @@ fn with_cache_marks(body: &Value) -> Value {
         }
     }
     out
+}
+
+/// One cache breakpoint: `ephemeral`, with the lifetime asked for when one is
+/// (`1h`). Every mark of a request carries the same lifetime, so the rule that
+/// a longer one comes before a shorter one always holds.
+pub(super) fn cache_mark(ttl: &str) -> Value {
+    let ttl = ttl.trim();
+    if ttl.is_empty() {
+        json!({"type": "ephemeral"})
+    } else {
+        json!({"type": "ephemeral", "ttl": ttl})
+    }
 }
 
 /// Whether a status means "busy, try again" rather than "this request is
@@ -214,6 +226,14 @@ pub struct Settings {
     /// Whether the messages format marks its cache breakpoints
     /// ([`with_cache_marks`]); unused by the chat format.
     pub prompt_cache: bool,
+    /// The cache lifetime asked for (`1h`, `5m`); blank asks for none (the
+    /// admin entry's `cache_ttl`).
+    pub cache_ttl: String,
+    /// The chat format's models that cache only where marked, by the start of
+    /// their id (the admin entry's `cache_marks_for`).
+    pub cache_marks_for: Vec<String>,
+    /// The chat format's body field for the session's id; blank sends none.
+    pub session_field: String,
     /// The version header the messages format sends; unused by the other.
     pub api_version: String,
     /// The catalogue id this route is chosen by: a configured model's name,
@@ -240,6 +260,9 @@ impl Default for Settings {
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_retries: DEFAULT_MAX_RETRIES,
             prompt_cache: true,
+            cache_ttl: String::new(),
+            cache_marks_for: Vec::new(),
+            session_field: String::new(),
             api_version: DEFAULT_API_VERSION.to_string(),
             route: String::new(),
             context_window: super::compact::DEFAULT_CONTEXT_WINDOW,
@@ -894,6 +917,15 @@ impl ApiBackend {
             api_version: self.settings.api_version.clone(),
             retries: self.settings.max_retries,
             prompt_cache: self.settings.prompt_cache,
+            cache_ttl: self.settings.cache_ttl.clone(),
+            chat_marks: self.settings.format == WireFormat::Openai
+                && self
+                    .settings
+                    .cache_marks_for
+                    .iter()
+                    .any(|start| self.settings.model.starts_with(start.as_str())),
+            session: (!self.settings.session_field.is_empty() && !self.session.is_empty())
+                .then(|| (self.settings.session_field.clone(), self.session.clone())),
         })
     }
 
@@ -1051,6 +1083,18 @@ impl ApiBackend {
                 cache_creation_tokens: reply.cache_creation_tokens,
                 cache_read_tokens: reply.cache_read_tokens,
             });
+            // How full the window is: everything this request read (fresh,
+            // written to the cache, read from it) and what it wrote, as a CLI
+            // route reports it, so a client shows the fill for an API model too.
+            if self.settings.context_window > 0 {
+                on_event(&AgentEvent::Context {
+                    used: u64::from(reply.input_tokens)
+                        + u64::from(reply.cache_creation_tokens)
+                        + u64::from(reply.cache_read_tokens)
+                        + u64::from(reply.output_tokens),
+                    size: self.settings.context_window,
+                });
+            }
 
             self.messages.push(assistant_message(&reply));
 
@@ -1115,6 +1159,13 @@ struct Http {
     api_version: String,
     retries: u32,
     prompt_cache: bool,
+    /// The lifetime every cache mark asks for; blank asks for none.
+    cache_ttl: String,
+    /// The chat format: this model caches only what is marked
+    /// ([`super::openai::with_cache_marks`]).
+    chat_marks: bool,
+    /// The chat format: the body field and the session's id sent in it.
+    session: Option<(String, String)>,
 }
 
 impl Http {
@@ -1171,12 +1222,31 @@ impl Http {
         match self.format {
             WireFormat::Anthropic if self.prompt_cache => request
                 .header("anthropic-version", &self.api_version)
-                .json(&with_cache_marks(payload)),
+                .json(&with_cache_marks(payload, &self.cache_ttl)),
             WireFormat::Anthropic => request
                 .header("anthropic-version", &self.api_version)
                 .json(payload),
-            WireFormat::Openai => request.json(&super::openai::request(payload)),
+            WireFormat::Openai => request.json(&self.chat_body(payload)),
         }
+    }
+
+    /// The chat format's request, cached as well as the service allows: the
+    /// marks for a model that caches only where marked, the session's id for a
+    /// router to keep it on one provider (whose cache holds the prefix), and
+    /// the usage asked for on a streamed reply, which is where the cached
+    /// tokens are reported.
+    fn chat_body(&self, payload: &Value) -> Value {
+        let mut body = super::openai::request(payload);
+        if self.prompt_cache && self.chat_marks {
+            body = super::openai::with_cache_marks(&body, &self.cache_ttl);
+        }
+        if let Some((field, id)) = &self.session {
+            body[field.as_str()] = json!(id);
+        }
+        if body.get("stream") == Some(&json!(true)) {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        body
     }
 }
 

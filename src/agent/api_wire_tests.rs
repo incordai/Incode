@@ -63,6 +63,9 @@ fn http(endpoint: String, format: WireFormat, auth: KeyHeader) -> Http {
         api_version: DEFAULT_API_VERSION.to_string(),
         retries: DEFAULT_MAX_RETRIES,
         prompt_cache: true,
+        cache_ttl: String::new(),
+        chat_marks: false,
+        session: None,
     }
 }
 
@@ -276,7 +279,7 @@ fn only_the_newest_block_of_the_conversation_is_marked() {
         ],
         &[],
     );
-    let marked = with_cache_marks(&body);
+    let marked = with_cache_marks(&body, "");
     assert_eq!(marked["messages"][0]["content"], "first");
     let blocks = &marked["messages"][1]["content"];
     assert!(blocks[0].get("cache_control").is_none(), "{marked}");
@@ -491,4 +494,73 @@ fn a_model_named_outright_is_taken_whatever_it_is() {
     assert_eq!(backend.model(), Some("some-other-model"));
     backend.choose_model("OPUS");
     assert_eq!(backend.model(), Some("main-model"));
+}
+
+/// **THE CHAT FORMAT IS CACHED AS THE SERVICE ALLOWS** (the owner,
+/// 2026-11-27: on an API the cache is incode's to keep, make it cheap): a
+/// model that caches only where marked gets the request-wide mark and the
+/// system prompt's, with the entry's lifetime; the session's id goes in the
+/// entry's field, so a router keeps the conversation on one provider; a
+/// streamed request asks for its usage, where the cached tokens are reported.
+/// A model that caches on its own is sent no marks.
+#[test]
+fn the_chat_format_marks_its_cache_and_names_its_session() {
+    let body = {
+        let mut b = request_body("vendor/big", "the rules", &[json!({"role": "user", "content": "hi"})], &[]);
+        b["stream"] = json!(true);
+        b
+    };
+    let marked = Http {
+        cache_ttl: "1h".to_string(),
+        chat_marks: true,
+        session: Some(("session_id".to_string(), "s-1".to_string())),
+        ..http("http://127.0.0.1:1/v1/chat/completions".to_string(), WireFormat::Openai, KeyHeader::Bearer)
+    }
+    .chat_body(&body);
+    let one_hour = json!({"type": "ephemeral", "ttl": "1h"});
+    assert_eq!(marked["cache_control"], one_hour, "{marked}");
+    assert_eq!(marked["messages"][0]["role"], "system");
+    assert_eq!(marked["messages"][0]["content"][0]["text"], "the rules");
+    assert_eq!(marked["messages"][0]["content"][0]["cache_control"], one_hour);
+    assert_eq!(marked["session_id"], "s-1");
+    assert_eq!(marked["stream_options"]["include_usage"], true);
+
+    let plain = http("http://127.0.0.1:1/v1/chat/completions".to_string(), WireFormat::Openai, KeyHeader::Bearer)
+        .chat_body(&body);
+    assert!(plain.get("cache_control").is_none(), "{plain}");
+    assert_eq!(plain["messages"][0]["content"], "the rules");
+    assert!(plain.get("session_id").is_none());
+}
+
+/// **A LIFETIME GOES ON EVERY MARK OF THE MESSAGES FORMAT**, the same on
+/// each, so a longer one never follows a shorter one; none asked, none sent.
+#[test]
+fn the_messages_formats_marks_carry_the_entrys_lifetime() {
+    let body = request_body(
+        "m",
+        "the rules",
+        &[json!({"role": "user", "content": "hi"})],
+        &[json!({"name": "read", "description": "", "input_schema": {"type": "object"}})],
+    );
+    let marked = with_cache_marks(&body, "1h");
+    let one_hour = json!({"type": "ephemeral", "ttl": "1h"});
+    assert_eq!(marked["tools"][0]["cache_control"], one_hour);
+    assert_eq!(marked["system"][0]["cache_control"], one_hour);
+    assert_eq!(marked["messages"][0]["content"][0]["cache_control"], one_hour);
+    assert_eq!(with_cache_marks(&body, "")["system"][0]["cache_control"], json!({"type": "ephemeral"}));
+}
+
+/// **A ROUTER'S CACHE WRITES ARE COUNTED APART**: read and written tokens
+/// both come out of the prompt count, as the messages shape keeps them.
+#[test]
+fn a_chat_replys_cache_reads_and_writes_are_counted_apart() {
+    let reply = super::super::openai::reply(
+        r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1000,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":700,"cache_write_tokens":200}}}"#,
+    )
+    .expect("read");
+    let usage = &serde_json::from_str::<Value>(&reply).expect("json")["usage"];
+    assert_eq!(usage["input_tokens"], 100);
+    assert_eq!(usage["cache_read_input_tokens"], 700);
+    assert_eq!(usage["cache_creation_input_tokens"], 200);
 }

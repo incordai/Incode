@@ -91,6 +91,14 @@ pub fn model_settings(
         // Zero is meaningful here — never retry — so it is taken as given.
         max_retries: model.max_retries.unwrap_or(super::api::DEFAULT_MAX_RETRIES),
         prompt_cache: model.prompt_cache.unwrap_or(true),
+        cache_ttl: model.cache_ttl.as_deref().map(str::trim).unwrap_or("").to_string(),
+        cache_marks_for: model
+            .cache_marks_for
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        session_field: model.session_field.as_deref().map(str::trim).unwrap_or("").to_string(),
         api_version: model
             .api_version
             .as_deref()
@@ -336,6 +344,9 @@ mod tests {
             timeout_secs: None,
             max_retries: None,
             prompt_cache: None,
+            cache_ttl: None,
+            cache_marks_for: Vec::new(),
+            session_field: None,
             auth: None,
             api_version: None,
             context_window: None,

@@ -118,6 +118,23 @@ pub struct ApiModel {
     /// false for a service that refuses `cache_control`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
+    /// How long the service is asked to keep the cached prompt: `1h`, or `5m`.
+    /// Unset sends no lifetime, the service's own (5 minutes where it has
+    /// one). An hour costs more to write once and survives a pause between
+    /// turns, where five minutes would write the whole conversation again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
+    /// The chat format: the beginnings of the model ids that cache only what
+    /// the request marks (`cache_control`), as a router serving several
+    /// vendors documents; every other model there caches on its own. Empty:
+    /// nothing is marked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_marks_for: Vec<String>,
+    /// The chat format: the body field the session's id is sent in, so a
+    /// router keeps sending the conversation to the provider whose cache
+    /// holds it. Unset sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_field: Option<String>,
     /// Which header carries the key: `x-api-key` or `bearer`. Unset is the
     /// format's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
