@@ -361,6 +361,7 @@ fn a_model() -> ApiModel {
         cache_ttl: Some("1h".to_string()),
         cache_marks_for: vec!["vendor/".to_string()],
         session_field: Some("session_id".to_string()),
+        effort_field: Some("reasoning.effort".to_string()),
         keep_tool_turns: Some(2),
         auth: Some(crate::agent::api::KeyHeader::Bearer),
         api_version: Some("2099-01-01".to_string()),

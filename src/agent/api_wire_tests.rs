@@ -66,6 +66,7 @@ fn http(endpoint: String, format: WireFormat, auth: KeyHeader) -> Http {
         cache_ttl: String::new(),
         chat_marks: false,
         session: None,
+        effort: None,
     }
 }
 
@@ -224,6 +225,40 @@ fn the_messages_format_sends_its_version_and_only_its_own_key_header() {
     assert_eq!(body["system"][0]["text"], "be brief");
     assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
     assert_eq!(parse_reply(&raw).expect("parsed").text, "hello");
+}
+
+/// The picker's effort goes where the route's service reads it (the messages format's `output_config.effort`,
+/// the field Anthropic's Messages API documents), beside what the body already holds; a route that names no field
+/// sends none (the owner, 2026-11-27: every API has an effort, and Incode's had none).
+#[test]
+fn the_effort_goes_in_the_field_the_route_names() {
+    let (base, server) = serve_once(MESSAGES_REPLY, false);
+    let transport = Http {
+        effort: Some(("output_config.effort".to_string(), "high".to_string())),
+        ..http(format!("{base}/v1/messages"), WireFormat::Anthropic, KeyHeader::XApiKey)
+    };
+    transport.send(&prompt_body()).expect("sent");
+    let (_, body) = head_and_body(&server.join().expect("server"));
+    assert_eq!(body["output_config"]["effort"], "high");
+    assert_eq!(body["system"][0]["text"], "be brief", "the rest of the body is as built");
+
+    let kept = with_effort(json!({"output_config": {"format": {"type": "json"}}}), "output_config.effort", "low");
+    assert_eq!(kept, json!({"output_config": {"format": {"type": "json"}, "effort": "low"}}));
+    assert_eq!(with_effort(json!({"a": 1}), "a.b", "low"), json!({"a": 1}), "through a non-object: left alone");
+
+    let settings = Settings { endpoint: "https://service.invalid/v1/messages".to_string(), ..Settings::default() };
+    let mut backend = ApiBackend::new(settings.clone(), std::path::Path::new("."), "", false);
+    backend.set_effort(Some("high"));
+    assert_eq!(backend.effort(), Some("high"));
+    assert!(backend.http().expect("transport").effort.is_none(), "no effort_field: no effort sent");
+    let mut named = ApiBackend::new(
+        Settings { effort_field: "output_config.effort".to_string(), ..settings },
+        std::path::Path::new("."),
+        "",
+        false,
+    );
+    named.set_effort(Some("low"));
+    assert_eq!(named.http().expect("transport").effort, Some(("output_config.effort".to_string(), "low".to_string())));
 }
 
 /// **A TOOL LOOP READS ITS PREFIX FROM CACHE.** Every round re-sends the

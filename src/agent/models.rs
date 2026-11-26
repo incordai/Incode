@@ -116,6 +116,7 @@ fn entry_settings(
             .filter(|p| !p.is_empty())
             .collect(),
         session_field: model.session_field.as_deref().map(str::trim).unwrap_or("").to_string(),
+        effort_field: model.effort_field.as_deref().map(str::trim).unwrap_or("").to_string(),
         // Zero is meaningful here — never fold — so it is taken as given.
         keep_tool_turns: model
             .keep_tool_turns
@@ -637,6 +638,7 @@ mod tests {
             cache_ttl: None,
             cache_marks_for: Vec::new(),
             session_field: None,
+            effort_field: None,
             keep_tool_turns: None,
             auth: None,
             api_version: None,

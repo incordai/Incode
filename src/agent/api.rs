@@ -240,6 +240,8 @@ pub struct Settings {
     pub cache_marks_for: Vec<String>,
     /// The chat format's body field for the session's id; blank sends none.
     pub session_field: String,
+    /// The dotted path the effort goes in (the admin entry's `effort_field`); blank sends none.
+    pub effort_field: String,
     /// The latest turns that keep their tool calls whole; 0 never folds
     /// ([`super::compact::fold_tool_turns`]).
     pub keep_tool_turns: usize,
@@ -272,6 +274,7 @@ impl Default for Settings {
             cache_ttl: String::new(),
             cache_marks_for: Vec::new(),
             session_field: String::new(),
+            effort_field: String::new(),
             keep_tool_turns: DEFAULT_KEEP_TOOL_TURNS,
             api_version: DEFAULT_API_VERSION.to_string(),
             route: String::new(),
@@ -804,6 +807,8 @@ pub struct ApiBackend {
     cancel: Option<crate::runtime::cancel::CancelToken>,
     /// Pictures for the next turn's prompt only.
     images: Vec<crate::toolbox::Image>,
+    /// The picker's effort, sent where the route's `effort_field` says; none, the service's own default.
+    effort: Option<String>,
 }
 
 impl ApiBackend {
@@ -828,6 +833,7 @@ impl ApiBackend {
             served_by: Vec::new(),
             cancel: None,
             images: Vec::new(),
+            effort: None,
         }
     }
 
@@ -936,6 +942,11 @@ impl ApiBackend {
                     .any(|start| self.settings.model.starts_with(start.as_str())),
             session: (!self.settings.session_field.is_empty() && !self.session.is_empty())
                 .then(|| (self.settings.session_field.clone(), self.session.clone())),
+            effort: self
+                .effort
+                .clone()
+                .filter(|_| !self.settings.effort_field.is_empty())
+                .map(|level| (self.settings.effort_field.clone(), level)),
         })
     }
 
@@ -1183,6 +1194,24 @@ struct Http {
     chat_marks: bool,
     /// The chat format: the body field and the session's id sent in it.
     session: Option<(String, String)>,
+    /// The dotted path the effort goes in, and the level; none sends no effort.
+    effort: Option<(String, String)>,
+}
+
+/// `body` with `level` set at the dotted `path` (`output_config.effort`), the objects on the way made or kept: the
+/// picker's effort where the route's service reads it. A path through a value that is not an object is left alone.
+fn with_effort(mut body: Value, path: &str, level: &str) -> Value {
+    let mut at = &mut body;
+    let mut parts = path.split('.').map(str::trim).filter(|p| !p.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        let Some(fields) = at.as_object_mut() else { return body };
+        if parts.peek().is_none() {
+            fields.insert(part.to_string(), json!(level));
+            break;
+        }
+        at = fields.entry(part.to_string()).or_insert_with(|| json!({}));
+    }
+    body
 }
 
 impl Http {
@@ -1236,14 +1265,18 @@ impl Http {
             KeyHeader::XApiKey => request.header("x-api-key", &self.key),
             KeyHeader::Bearer => request.bearer_auth(&self.key),
         };
+        let body = match self.format {
+            WireFormat::Anthropic if self.prompt_cache => with_cache_marks(payload, &self.cache_ttl),
+            WireFormat::Anthropic => payload.clone(),
+            WireFormat::Openai => self.chat_body(payload),
+        };
+        let body = match &self.effort {
+            Some((path, level)) => with_effort(body, path, level),
+            None => body,
+        };
         match self.format {
-            WireFormat::Anthropic if self.prompt_cache => request
-                .header("anthropic-version", &self.api_version)
-                .json(&with_cache_marks(payload, &self.cache_ttl)),
-            WireFormat::Anthropic => request
-                .header("anthropic-version", &self.api_version)
-                .json(payload),
-            WireFormat::Openai => request.json(&self.chat_body(payload)),
+            WireFormat::Anthropic => request.header("anthropic-version", &self.api_version).json(&body),
+            WireFormat::Openai => request.json(&body),
         }
     }
 
@@ -1442,6 +1475,14 @@ impl AgentBackend for ApiBackend {
     /// were in fact the most strongly enforced of the three routes.
     fn enforces(&self) -> crate::guards::Enforcement {
         crate::guards::Enforcement::EVERYTHING
+    }
+
+    fn set_effort(&mut self, effort: Option<&str>) {
+        self.effort = effort.map(str::trim).filter(|e| !e.is_empty()).map(str::to_string);
+    }
+
+    fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
     }
 
     fn run_turn(

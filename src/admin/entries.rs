@@ -135,6 +135,10 @@ pub struct ApiModel {
     /// holds it. Unset sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_field: Option<String>,
+    /// Where the picker's effort goes in the request body, as a dotted path (the messages format's
+    /// `output_config.effort`). Unset sends no effort: a service that does not document one is never sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_field: Option<String>,
     /// How many of the latest turns, the one under way included, keep their
     /// tool calls whole; the ones before keep only their words and their tools'
     /// names, the host keeping the full record. Unset is
