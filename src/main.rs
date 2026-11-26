@@ -387,9 +387,14 @@ fn run_models(rest: &[String]) -> anyhow::Result<()> {
     let Some(name) = rest.iter().map(|a| a.trim()).find(|a| !a.is_empty() && !a.starts_with('-')) else {
         anyhow::bail!("usage: incode models <api route name>");
     };
-    let settings = incord_code::agent::models::settings_for(name)
+    // As written: its `newest:<family>` models are resolved from the list this reads.
+    let settings = incord_code::agent::models::listing_settings_for(name)
         .ok_or_else(|| anyhow::anyhow!("`{name}` is not an API route whose key is set"))?;
     let models = incord_code::agent::models::listed_models(&settings).map_err(|why| anyhow::anyhow!(why))?;
+    // Kept, so the route's newest model is known without asking the service on every turn.
+    if let Err(why) = incord_code::agent::models::remember_list(name, &models) {
+        eprintln!("incode: {why}");
+    }
     println!("{}", serde_json::to_string(&models)?);
     Ok(())
 }

@@ -52,6 +52,23 @@ pub fn model_settings(
     model: &ApiModel,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Settings, String> {
+    resolve_newest(entry_settings(model, env)?)
+}
+
+/// The settings for `id`'s admin.json `api_models` entry as written, a `newest:<family>` not yet resolved: what
+/// reading its model list needs (`incode models`), which is what resolves it. `None` as [`settings_for`].
+#[must_use]
+pub fn listing_settings_for(id: &str) -> Option<Settings> {
+    let admin = AdminConfig::load_default();
+    let model = admin.api_models.iter().find(|m| m.name.trim().eq_ignore_ascii_case(id.trim()))?;
+    entry_settings(model, &super::api::non_empty).ok()
+}
+
+/// [`model_settings`] before its `newest:<family>` values are resolved.
+fn entry_settings(
+    model: &ApiModel,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Settings, String> {
     let name = model.name.trim();
     if name.is_empty() {
         return Err("this model has no name, so it could not be chosen".to_string());
@@ -181,7 +198,7 @@ pub fn list_models(settings: &Settings) -> Result<Vec<String>, String> {
 
 /// One model a service lists: its id, the name it gives it, and whether it is
 /// free to use (a router marks those with a `:free` id, or prices them at 0).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ListedModel {
     pub id: String,
     pub name: String,
@@ -216,6 +233,130 @@ pub fn listed_models(settings: &Settings) -> Result<Vec<ListedModel>, String> {
         }
     }
     Ok(models)
+}
+
+/// The folder each route's last read list is kept in, under incode's data directory.
+const LISTS_DIR: &str = "lists";
+
+/// Where `route`'s last read list is kept: `<data dir>/lists/<route>.json`; `None` for a name that is not a plain
+/// word (it names a file).
+fn list_file(route: &str) -> Option<std::path::PathBuf> {
+    let route = route.trim();
+    let plain = !route.is_empty() && route.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    plain.then(|| AdminConfig::default_dir().join(LISTS_DIR).join(format!("{route}.json")))
+}
+
+/// Keep `route`'s list as read, for [`resolve_newest`] to read without asking the service again. `incode models`
+/// calls it each time it reads the list (the host runs it at start, when a key is saved, and every few hours).
+///
+/// # Errors
+///
+/// When the folder or the file cannot be written.
+pub fn remember_list(route: &str, models: &[ListedModel]) -> Result<(), String> {
+    let path = list_file(route).ok_or_else(|| format!("`{route}` is not a route name a list can be kept for"))?;
+    let dir = path.parent().ok_or_else(|| "the list has no folder".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
+    let text = serde_json::to_string(models).map_err(|e| e.to_string())?;
+    // Written whole, then moved over the old one, so a reader never sees half a list.
+    let partial = path.with_extension("json.part");
+    std::fs::write(&partial, text).map_err(|e| format!("could not write {}: {e}", partial.display()))?;
+    std::fs::rename(&partial, &path).map_err(|e| format!("could not replace {}: {e}", path.display()))
+}
+
+/// `route`'s kept list, empty when none was kept or it cannot be read.
+fn remembered_list(route: &str) -> Vec<ListedModel> {
+    list_file(route)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// The family in a value written `newest:<family>` (`newest:haiku`): the newest model of that family in the route's
+/// own list is meant (the project's rule: a model is named by its family, never by an id that goes stale).
+fn newest_family(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let (prefix, family) = value.split_at_checked("newest:".len())?;
+    (prefix.eq_ignore_ascii_case("newest:") && !family.trim().is_empty()).then(|| family.trim())
+}
+
+/// The version an id carries, to order a family's models by, as numbers: from the first part that is a number, it
+/// and the short number parts after it (`vendor-small-4-5` is `[4, 5]`, `vendor-big-4-1-20250805` is `[4, 1]`, a
+/// date being no part of a version), or a dotted one (`router/vendor-small-4.5` is `[4, 5]`). `None` without one.
+fn version_of(id: &str) -> Option<Vec<u64>> {
+    let id = id.rsplit('/').next().unwrap_or(id);
+    let id = id.split(':').next().unwrap_or(id);
+    let mut parts = id.split('-').skip_while(|p| p.parse::<u64>().is_err() && !is_dotted(p));
+    let first = parts.next()?;
+    if is_dotted(first) {
+        return first.split('.').map(|n| n.parse().ok()).collect();
+    }
+    let mut version: Vec<u64> = vec![first.parse().ok()?];
+    version.extend(parts.take_while(|p| p.len() <= 3).map_while(|p| p.parse::<u64>().ok()));
+    Some(version)
+}
+
+fn is_dotted(part: &str) -> bool {
+    part.contains('.') && part.split('.').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Of `ids`, the newest of `family` (one of its `-` or `/` separated words, any case): the highest version, then
+/// the plainest id (a dated snapshot or a `:free` copy is longer), then the first listed. `None` when the list has
+/// no versioned model of the family.
+fn newest_of(family: &str, ids: &[String]) -> Option<String> {
+    let of_family = |id: &str| id.split(['-', '/', ':']).any(|w| w.eq_ignore_ascii_case(family));
+    let mut best: Option<((Vec<u64>, std::cmp::Reverse<usize>), &String)> = None;
+    for id in ids.iter().filter(|id| of_family(id)) {
+        let Some(version) = version_of(id) else { continue };
+        let key = (version, std::cmp::Reverse(id.len()));
+        if best.as_ref().is_none_or(|(k, _)| key > *k) {
+            best = Some((key, id));
+        }
+    }
+    best.map(|(_, id)| id.clone())
+}
+
+/// `value` as the id to send: a `newest:<family>` resolved against `ids` (`None` when the list has none of it), any
+/// other value as it is.
+fn resolve_in(value: &str, ids: &[String]) -> Option<String> {
+    match newest_family(value) {
+        Some(family) => newest_of(family, ids),
+        None => Some(value.trim().to_string()),
+    }
+}
+
+/// The settings with every `newest:<family>` in their model, sub-model and aliases resolved against the route's own
+/// list, as `incode models` kept it. An alias whose family the list lacks is dropped, a sub-model left unset (the
+/// model serves sub-agents); the model itself must be found.
+///
+/// # Errors
+///
+/// When a `newest:<family>` is asked for and no list is kept, or the model's family is not in it.
+fn resolve_newest(mut settings: Settings) -> Result<Settings, String> {
+    let wanted = std::iter::once(&settings.model)
+        .chain(std::iter::once(&settings.sub_model))
+        .chain(settings.aliases.iter().map(|(_, id)| id))
+        .any(|value| newest_family(value).is_some());
+    if !wanted {
+        return Ok(settings);
+    }
+    // Only the kept list: this runs whenever the catalogue asks which routes are usable, which must never wait on
+    // the network. `incode models <route>` reads and keeps it.
+    let ids: Vec<String> = remembered_list(&settings.route).into_iter().map(|m| m.id).collect();
+    if ids.is_empty() {
+        return Err(format!(
+            "{}'s model list is not read yet (`incode models {}`), so its newest model is not known",
+            settings.route, settings.route
+        ));
+    }
+    settings.model = resolve_in(&settings.model, &ids).ok_or_else(|| {
+        format!("{} lists no model of `{}`, the model it is set to", settings.route, settings.model.trim())
+    })?;
+    settings.sub_model = resolve_in(&settings.sub_model, &ids).unwrap_or_default();
+    settings.aliases = std::mem::take(&mut settings.aliases)
+        .into_iter()
+        .filter_map(|(name, id)| resolve_in(&id, &ids).map(|id| (name, id)))
+        .collect();
+    Ok(settings)
 }
 
 fn fetch_models_page(
@@ -407,6 +548,67 @@ pub fn is_api_route(id: &str) -> bool {
 mod tests {
     use super::*;
     use crate::agent::api::KeyHeader;
+
+    /// THE NEWEST OF A FAMILY, FROM THE ROUTE'S OWN LIST (the owner, 2026-11-27: the shipped defaults named an
+    /// old model by id). Versions order as numbers, a date is no part of one, a dotted version reads as one, and a
+    /// dated or `:free` copy loses a tie to the plain id.
+    #[test]
+    fn newest_picks_the_highest_version_of_the_family() {
+        let ids: Vec<String> = [
+            "claude-haiku-4-5-20251001",
+            "claude-haiku-4-5",
+            "claude-haiku-5-5",
+            "claude-opus-4-1-20250805",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert_eq!(newest_of("haiku", &ids).as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(newest_of("Opus", &ids).as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(newest_of("mystery", &ids), None);
+        assert_eq!(version_of("claude-opus-4-1-20250805"), Some(vec![4, 1]));
+        assert_eq!(version_of("anthropic/claude-haiku-4.5"), Some(vec![4, 5]));
+
+        let routed: Vec<String> = ["anthropic/claude-haiku-4.5", "anthropic/claude-haiku-5.5:free", "anthropic/claude-haiku-5.5"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(newest_of("haiku", &routed).as_deref(), Some("anthropic/claude-haiku-5.5"));
+        assert_eq!(resolve_in("newest:haiku", &routed).as_deref(), Some("anthropic/claude-haiku-5.5"));
+        assert_eq!(resolve_in(" glm-5.3 ", &routed).as_deref(), Some("glm-5.3"), "an id is used as written");
+    }
+
+    /// A route whose model is `newest:<family>` is usable only once its list is kept, and then runs on the newest;
+    /// a family missing from the list drops that alias and leaves the sub-model unset, never sends the word.
+    #[test]
+    fn newest_resolves_from_the_kept_list_only() {
+        let _guard = crate::brief::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::env::set_var(crate::admin::DATA_DIR_ENV, dir.path());
+        let entry = ApiModel {
+            name: "newest-route".to_string(),
+            url: "https://api.example.test/v1/messages".to_string(),
+            key_env: "NEWEST_TEST_KEY".to_string(),
+            model: "newest:opus".to_string(),
+            sub_model: "newest:nano".to_string(),
+            aliases: [("haiku".to_string(), "newest:haiku".to_string())].into_iter().collect(),
+            ..ApiModel::default()
+        };
+        let env = env_with(&[("NEWEST_TEST_KEY", "k")]);
+        let unread = model_settings(&entry, &env).unwrap_err();
+        assert!(unread.contains("not read yet"), "{unread}");
+        let listed = |id: &str| ListedModel { id: id.to_string(), name: id.to_string(), free: false };
+        remember_list("newest-route", &[listed("claude-opus-4-1"), listed("claude-opus-5-5"), listed("claude-haiku-5-5")])
+            .expect("kept");
+        let settings = model_settings(&entry, &env).expect("resolved");
+        assert_eq!(settings.model, "claude-opus-5-5");
+        assert_eq!(settings.sub_model, "", "no nano listed: unset, the model serves sub-agents");
+        assert_eq!(settings.aliases.get("haiku").map(String::as_str), Some("claude-haiku-5-5"));
+        assert_eq!(listing_settings_for("not-in-admin"), None);
+        std::env::remove_var(crate::admin::DATA_DIR_ENV);
+    }
 
     fn env_with(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         move |name| {
