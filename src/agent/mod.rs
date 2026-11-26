@@ -29,6 +29,7 @@ pub mod catalogue;
 pub mod claude_code;
 pub mod codex;
 pub mod compact;
+pub mod folding;
 mod handover;
 pub mod models;
 pub mod openai;

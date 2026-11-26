@@ -199,6 +199,46 @@ pub fn fold_tool_turns(messages: &mut Vec<Value>, keep_turns: usize) -> usize {
     folded
 }
 
+/// A tool as its card shows it (the owner, 2026-11-27: keep the names, as the agent's card does): its name, and the
+/// file or address it worked on when the call names one, never the rest of its input. Pure.
+#[must_use]
+pub fn tool_label(name: &str, input: &Value) -> String {
+    let target = ["file_path", "path", "notebook_path", "url"]
+        .iter()
+        .find_map(|key| input.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    match target {
+        Some(t) => format!("{name} {}", t.chars().take(160).collect::<String>()),
+        None => name.to_string(),
+    }
+}
+
+/// The plan a task-list call holds, in one line (`[plan: done: … | doing: … | next: …]`), so the turn after a fold
+/// still knows what is done and what comes next (the owner, 2026-11-27). The task list of incode and of an agent CLI
+/// (`todos`, each `content`) or a CLI's plan (`plan`, each `step`), each with its `status`. `None` for any other call.
+#[must_use]
+pub fn plan_line(input: &Value) -> Option<String> {
+    let items = input.get("todos").or_else(|| input.get("plan")).and_then(Value::as_array)?;
+    let (mut done, mut doing, mut next) = (Vec::new(), Vec::new(), Vec::new());
+    for item in items {
+        let Some(text) = item.get("content").or_else(|| item.get("step")).and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        match item.get("status").and_then(Value::as_str).unwrap_or("pending") {
+            "completed" => done.push(text),
+            "in_progress" => doing.push(text),
+            _ => next.push(text),
+        }
+    }
+    let parts: Vec<String> = [("done", done), ("doing", doing), ("next", next)]
+        .into_iter()
+        .filter(|(_, tasks)| !tasks.is_empty())
+        .map(|(label, tasks)| format!("{label}: {}", tasks.join("; ")))
+        .collect();
+    (!parts.is_empty()).then(|| format!("[plan: {}]", parts.join(" | ")))
+}
+
 /// An assistant message that asks for a tool.
 fn calls_tools(message: &Value) -> bool {
     role(message) == "assistant" && blocks_of(message).any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
@@ -208,10 +248,12 @@ fn blocks_of(message: &Value) -> impl Iterator<Item = &Value> {
     message.get("content").and_then(Value::as_array).into_iter().flatten()
 }
 
-/// One turn's answers as one: its text, then the tools it used by name, each once, in order.
+/// One turn's answers as one: its text, then the tools it used as their cards name them, each once, in order, then
+/// the plan as the turn left it.
 fn folded_answer(turn: &[Value]) -> Value {
     let mut text: Vec<String> = Vec::new();
     let mut tools: Vec<String> = Vec::new();
+    let mut plan: Option<String> = None;
     for message in turn.iter().filter(|m| role(m) == "assistant") {
         match message.get("content") {
             Some(Value::String(s)) if !s.trim().is_empty() => text.push(s.trim().to_string()),
@@ -225,8 +267,14 @@ fn folded_answer(turn: &[Value]) -> Value {
                         }
                         Some("tool_use") => {
                             if let Some(name) = block.get("name").and_then(Value::as_str) {
-                                if !tools.iter().any(|t| t == name) {
-                                    tools.push(name.to_string());
+                                let input = block.get("input").cloned().unwrap_or(Value::Null);
+                                if let Some(line) = plan_line(&input) {
+                                    plan = Some(line);
+                                    continue;
+                                }
+                                let label = tool_label(name, &input);
+                                if !tools.contains(&label) {
+                                    tools.push(label);
                                 }
                             }
                         }
@@ -239,6 +287,7 @@ fn folded_answer(turn: &[Value]) -> Value {
     if !tools.is_empty() {
         text.push(format!("[tools used: {}]", tools.join(", ")));
     }
+    text.extend(plan);
     json!({"role": "assistant", "content": [{"type": "text", "text": text.join("\n\n")}]})
 }
 
@@ -399,10 +448,19 @@ mod tests {
     /// folded, are left exactly as they were sent, so the cache still holds them.
     #[test]
     fn a_done_turn_keeps_only_its_words_and_its_tools_names() {
+        let plans = json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": "p", "name": "TodoWrite", "input": {"todos": [
+                {"content": "read a.rs", "status": "completed"},
+                {"content": "fix the parser", "status": "in_progress"},
+                {"content": "run the tests", "status": "pending"}
+            ]}}
+        ]});
         let mut messages = vec![
             prompt("one"),
             calls("a"),
             answers("a"),
+            plans,
+            answers("p"),
             calls("a2"),
             answers("a2"),
             says("done one"),
@@ -422,13 +480,13 @@ mod tests {
         assert_eq!(messages[1]["role"], "assistant");
         assert_eq!(
             messages[1]["content"][0]["text"],
-            "looking\n\nlooking\n\ndone one\n\n[tools used: Read]",
-            "its words, then each tool once by name"
+            "looking\n\nlooking\n\ndone one\n\n[tools used: Read a.rs]\n\n\
+             [plan: done: read a.rs | doing: fix the parser | next: run the tests]",
+            "its words, each tool once as its card names it, then the plan as the turn left it"
         );
-        assert!(!messages[1].to_string().contains("a.rs"), "no call's input is kept");
         assert!(!messages[1].to_string().contains("fn main"), "no result is kept");
-        assert_eq!(messages[2..4], before[6..8], "a turn without tools is as it was");
-        assert_eq!(messages[4..], before[8..], "the turn under way keeps its calls");
+        assert_eq!(messages[2..4], before[8..10], "a turn without tools is as it was");
+        assert_eq!(messages[4..], before[10..], "the turn under way keeps its calls");
         assert!(pairs_intact(&messages));
 
         let once = messages.clone();

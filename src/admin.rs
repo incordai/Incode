@@ -374,6 +374,13 @@ pub struct AdminConfig {
     /// `OTEL_EXPORTER_OTLP_ENDPOINT`. Off when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<bool>,
+    /// How full an agent CLI's context may get, in percent of its window,
+    /// before the next turn starts a fresh session seeded with incode's
+    /// folded history — the prompts, the model's words and its tools' names,
+    /// not the calls ([`crate::agent::folding`]). Unset is
+    /// [`crate::agent::folding::DEFAULT_FOLD_AT_PERCENT`]; 0 never folds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_fold_at_percent: Option<u64>,
 }
 
 mod entries;

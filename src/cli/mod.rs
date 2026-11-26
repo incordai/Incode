@@ -306,7 +306,14 @@ pub(crate) fn route_backend(
                 workspace,
             )),
         ),
-        None => run_backend(workspace, agent_id, binary, guards, system_prompt),
+        // An agent CLI's context is incode's to keep, folded once it grows (the owner, 2026-11-27).
+        None => Box::new(crate::agent::folding::FoldingCli::from_settings(run_backend(
+            workspace,
+            agent_id,
+            binary,
+            guards,
+            system_prompt,
+        ))),
     }
 }
 

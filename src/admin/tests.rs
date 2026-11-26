@@ -479,6 +479,7 @@ fn settings_round_trip_through_the_file() {
         permissions: one_rule_of_each_kind(),
         // Telemetry the owner turned on must stay on.
         telemetry: Some(true),
+        cli_fold_at_percent: Some(60),
     };
     admin.save(dir.path()).expect("saves");
 
