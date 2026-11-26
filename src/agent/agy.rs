@@ -389,10 +389,12 @@ impl AgyBackend {
     /// with every release, and a stale allowlist would start rejecting models
     /// that had just become valid. A wrong answer here costs one un-routed
     /// turn; forwarding a foreign name costs the entire run.
+    /// Whether agy serves `model`: an id of ITS OWN list, `agy models` (the owner, 2026-11-27: a role-routed agy turn
+    /// sent `claude-sonnet-4-6`, a prefix guess let it through, agy refused it as "not recognized" and the run fell back
+    /// to Claude Code). Not read: nothing is served, so agy's own default model stands.
     fn serves(&self, model: &str) -> bool {
-        const KNOWN_FAMILIES: [&str; 3] = ["gemini-", "claude-", "gpt-"];
-        let id = model.trim().to_ascii_lowercase();
-        KNOWN_FAMILIES.iter().any(|f| id.starts_with(f))
+        let id = model.trim();
+        !id.is_empty() && served_models(&self.binary).iter().any(|m| m.eq_ignore_ascii_case(id))
     }
 
     /// The prompt actually sent: the harness's context, then the task, budgeted for OS limits.
@@ -603,34 +605,13 @@ impl AgentBackend for AgyBackend {
             .collect();
     }
 
-    /// This agent's own ladder, in ITS namespace.
-    ///
-    /// The ids are taken from `agy models` on 1.4.7 (2026-10-27), not guessed:
-    /// `gemini-3.8-flash-{high,medium,low}`, `claude-sonnet-4-6`,
-    /// `claude-opus-4-6-thinking`, `gpt-oss-120b-medium`. The ladder named
-    /// `gemini-3.1-pro-high` before, which agy no longer serves — every
-    /// role-routed turn then failed "model … is not recognized" unless `-m`
-    /// named one it does. The shape mirrors the harness's own tiering — cheap
-    /// models for reading, strong ones for deciding and writing — so a role
-    /// means the same thing here as it does on any other agent even though
-    /// the names share nothing.
-    ///
-    /// Two candidates per role wherever there are two: this CLI has no fallback
-    /// flag, so only the first is ever sent, but the list documents the
-    /// intended order and costs nothing if that changes.
-    fn ladder_for(&self, role: &str) -> Vec<String> {
-        let ids: &[&str] = match role {
-            // Reading and locating: the cheapest model that can follow a file.
-            "explore" | "grunt" => &["gemini-3.8-flash-low", "gemini-3.8-flash-medium"],
-            // Judgement about code that already exists: the strongest it has.
-            "diagnose" | "review" | "plan" => &["claude-opus-4-6-thinking", "claude-sonnet-4-6"],
-            // Writing code, where being wrong is most expensive.
-            "implement" | "frontend" => &["claude-sonnet-4-6", "gemini-3.8-flash-high"],
-            // An unknown role gets nothing rather than a guess — the agent's
-            // own default then stands, which is the documented behaviour.
-            _ => &[],
-        };
-        ids.iter().map(|id| (*id).to_string()).collect()
+    /// This agent's own ladder: none. The ids it named were written from `agy models` on 1.4.7 (2026-10-27), and agy
+    /// stopped serving them (`claude-sonnet-4-6` on 2026-11-27; `gemini-3.1-pro-high` before), so every role-routed
+    /// turn failed "model … is not recognized" and fell to the next agent. A model id written in code goes stale with
+    /// the CLI; agy's own default model stands instead, the documented behaviour for a role with no candidate, and a
+    /// host that wants a model names one from agy's own list (`-m`, checked by [`Self::serves`]).
+    fn ladder_for(&self, _role: &str) -> Vec<String> {
+        Vec::new()
     }
 
     fn session_id(&self) -> Option<&str> {
@@ -1012,6 +993,62 @@ fn to_usage(wire: &WireUsage) -> crate::runtime::usage::TokenUsage {
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: wire.cache_read_tokens,
     }
+}
+
+/// The model ids `agy models` lists for `binary`, read once per process (it asks the service, so it takes a moment);
+/// empty when it cannot be read, so nothing is taken as served and agy's own default stands.
+fn served_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
+    static READ: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>> =
+        std::sync::OnceLock::new();
+    READ.get_or_init(Default::default)
+}
+
+/// Tests: what `agy models` lists for `binary`, without running it.
+#[cfg(test)]
+fn seed_served(binary: &str, ids: &[&str]) {
+    served_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(binary.to_string(), ids.iter().map(|id| (*id).to_string()).collect());
+}
+
+fn served_models(binary: &str) -> Vec<String> {
+    let read = served_cache();
+    if let Some(ids) = read.lock().unwrap_or_else(|e| e.into_inner()).get(binary) {
+        return ids.clone();
+    }
+    let mut command = Command::new(binary);
+    command.arg("models").stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let ids = match command.output() {
+        Ok(out) if out.status.success() => model_ids(&String::from_utf8_lossy(&out.stdout)),
+        Ok(out) => {
+            crate::trace!("agent", "agy models failed ({}); agy's own default model stands", out.status);
+            Vec::new()
+        }
+        Err(e) => {
+            crate::trace!("agent", "agy models did not start ({e}); agy's own default model stands");
+            Vec::new()
+        }
+    };
+    read.lock().unwrap_or_else(|e| e.into_inner()).insert(binary.to_string(), ids.clone());
+    ids
+}
+
+/// The ids in `agy models`' output: each line `<id>\t<name>`; a line without a tab (its "Fetching…" banner) is not
+/// a model. Pure.
+fn model_ids(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(id, _)| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect()
 }
 
 #[cfg(test)]

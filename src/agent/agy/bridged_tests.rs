@@ -229,6 +229,8 @@ fn a_bridged_turn_is_started_as_the_incode_agent_with_the_bridge_in_its_environm
     let mut backend = AgyBackend::new(PathBuf::from("ws"))
         .with_binary("/opt/agy")
         .with_tools(AgyTools::Incode);
+    // What this agy lists, as `agy models` would (`served_models`).
+    crate::agent::agy::seed_served("/opt/agy", &["gemini-3.1-pro-high"]);
     let cmd = backend.bridged_command("p", "incode-0a1b2c3d", &env);
     assert_eq!(cmd.get_program(), "/opt/agy");
     assert_eq!(cmd.get_current_dir(), Some(Path::new("ws")));

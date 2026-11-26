@@ -225,7 +225,8 @@ fn the_whole_policy_is_reported_as_unenforced_on_this_agent() {
 /// Only the first SERVEABLE candidate survives: no fallback chain here.
 #[test]
 fn a_fallback_chain_collapses_to_the_first_choice() {
-    let mut backend = AgyBackend::new(PathBuf::from("."));
+    let mut backend = AgyBackend { binary: "agy-test-chain".to_string(), ..AgyBackend::new(PathBuf::from(".")) };
+    seed_served(&backend.binary, &["gemini-3.8-flash-high", "gemini-3.1-pro-high"]);
     backend.set_models(&[
         "gemini-3.8-flash-high".to_string(),
         "gemini-3.1-pro-high".to_string(),
@@ -241,7 +242,8 @@ fn a_fallback_chain_collapses_to_the_first_choice() {
 /// own default standing loses routing; forwarding the name loses the run.
 #[test]
 fn a_foreign_model_id_is_dropped_rather_than_sent() {
-    let mut backend = AgyBackend::new(PathBuf::from("."));
+    let mut backend = AgyBackend { binary: "agy-test-foreign".to_string(), ..AgyBackend::new(PathBuf::from(".")) };
+    seed_served(&backend.binary, &["gemini-3.8-flash-high", "gemini-3.1-pro-high"]);
     backend.set_models(&["sonnet".to_string(), "opus".to_string()]);
     assert_eq!(
         backend.model(),
@@ -255,47 +257,35 @@ fn a_foreign_model_id_is_dropped_rather_than_sent() {
     assert_eq!(backend.model(), Some("gemini-3.1-pro-high"));
 }
 
-/// **This agent routes on its OWN ladder, not the operator's foreign one.**
-///
-/// Before this, a ladder of `sonnet, opus` left the agent un-routed and
-/// every role ran on its default — the expensive one. The ids below come
-/// from `agy models`, and a cheap role must not draw the strong model.
+/// **AGY SERVES ONLY WHAT ITS OWN LIST NAMES, AND NO MODEL ID IS WRITTEN HERE**
+/// (the owner, 2026-11-27: a role-routed agy turn sent `claude-sonnet-4-6`, written
+/// from agy 1.4.7's list; agy 1.5 refused it as "not recognized" and the run fell
+/// back to Claude Code). A role draws no candidate, so agy's own default stands; a
+/// model is served only when `agy models` lists it, and nothing when the list
+/// cannot be read.
 #[test]
-fn each_role_draws_a_model_this_agent_actually_has() {
-    // What `agy models` listed on 1.4.7 (2026-10-27). A family prefix alone
-    // let `gemini-3.1-pro-high` through after agy stopped serving it, and
-    // every role-routed turn failed "model … is not recognized"; re-measure
-    // this list when agy changes.
-    const SERVED: [&str; 6] = [
-        "gemini-3.8-flash-high",
-        "gemini-3.8-flash-medium",
-        "gemini-3.8-flash-low",
-        "claude-sonnet-4-6",
-        "claude-opus-4-6-thinking",
-        "gpt-oss-120b-medium",
-    ];
-    let backend = AgyBackend::new(PathBuf::from("."));
+fn agy_serves_only_what_its_own_list_names() {
+    let backend = AgyBackend { binary: "agy-test-served".to_string(), ..AgyBackend::new(PathBuf::from(".")) };
     for role in crate::roles::KNOWN_ROLES {
-        for id in backend.ladder_for(role) {
-            assert!(
-                backend.serves(&id),
-                "role {role} was given `{id}`, which this agent cannot serve"
-            );
-            assert!(
-                SERVED.contains(&id.as_str()),
-                "role {role} was given `{id}`, which `agy models` does not list"
-            );
-        }
+        assert!(backend.ladder_for(role).is_empty(), "role {role} draws no model id written in code");
     }
-    assert_ne!(
-        backend.ladder_for("explore"),
-        backend.ladder_for("implement"),
-        "reading and writing must not draw the same tier, or routing saves nothing"
-    );
-    assert!(
-        backend.ladder_for("no-such-role").is_empty(),
-        "an unknown role gets the agent's default, never a guess"
-    );
+    seed_served(&backend.binary, &["gemini-4-neon-high", "gemini-4-hydrogen-high"]);
+    assert!(backend.serves("gemini-4-neon-high"));
+    assert!(backend.serves(" GEMINI-4-NEON-HIGH "), "as agy spells it, whatever the case");
+    assert!(!backend.serves("claude-sonnet-4-6"), "a family prefix is not enough");
+    assert!(!backend.serves(""));
+
+    let unread = AgyBackend { binary: "agy-unreadable-list".to_string(), ..AgyBackend::new(PathBuf::from(".")) };
+    seed_served(&unread.binary, &[]);
+    assert!(!unread.serves("gemini-4-neon-high"), "an unread list serves nothing: agy's default stands");
+}
+
+/// `agy models`' output: each `<id>\t<name>` line, its "Fetching…" banner left out.
+#[test]
+fn the_model_listing_is_read_as_agy_prints_it() {
+    let listing = "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n\
+                   gemini-4-carbon-low\tGemini 4 Carbon (Low)\n\n";
+    assert_eq!(model_ids(listing), ["gemini-4-neon-high", "gemini-4-carbon-low"]);
 }
 
 /// A failed turn carries the agent's OWN reason, not a shrug.
@@ -411,6 +401,7 @@ fn a_default_turn_is_started_with_exactly_this_command() {
 #[test]
 fn a_configured_turn_is_started_with_exactly_this_command() {
     let mut backend = AgyBackend::new(PathBuf::from(".")).with_binary("/opt/agy");
+    seed_served("/opt/agy", &["gemini-3.1-pro-high"]);
     backend.set_models(&strings(&["sonnet", "gemini-3.1-pro-high"]));
     backend.set_permission_mode("read-only");
     backend.set_extra_dirs(vec![PathBuf::from("a"), PathBuf::from("b")]);
@@ -492,6 +483,8 @@ fn turn_on(
     let dir = tempfile::tempdir().expect("scratch");
     let fake = stand_in_agy(dir.path(), lines, stderr, code);
     let mut backend = AgyBackend::new(dir.path().to_path_buf()).with_binary(fake.to_string_lossy());
+    // What this stand-in agy lists, as `agy models` would (`served_models`).
+    seed_served(&backend.binary, &["gemini-3.8-flash-high", "gemini-3.1-pro-high"]);
     set_up(&mut backend);
     let mut seen = Vec::new();
     let result = backend
