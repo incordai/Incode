@@ -522,8 +522,15 @@ impl AgentSession {
             );
             crate::trace!("agent", "{handover}");
 
-            stream.start_new_line();
-            (stream.on_text)(&format!("\n[{handover}]\n\n"));
+            // Hosted by Watchman, the handover is not reply text (the owner, 2026-11-27: "[openrouter could not do it
+            // … — codex took over]" showed in the chat): the log has it, and Watchman shows the model that answered
+            // from each step's `_meta.incode` (the agent serving it).
+            if !crate::hosted::by_watchman() {
+                stream.start_new_line();
+                (stream.on_text)(&format!("\n[{handover}]\n\n"));
+            } else {
+                eprintln!("incode: {handover}");
+            }
             if restricted && !self.standby[index].runs_tools_here() {
                 self.notices.push(crate::custom_commands::not_enforced_by(
                     &took_over,

@@ -923,6 +923,11 @@ fn connected_later(
     let later = Arc::clone(later);
     Arc::new(move |line: String| {
         eprintln!("incode acp: {line}");
+        // Hosted by Watchman, how a server or tool came up is the log's, not the chat's (the owner, 2026-11-27: "MCP
+        // server inbrowse: connecting…" and "43 tool(s)" showed above the reply to "hi").
+        if crate::hosted::by_watchman() {
+            return;
+        }
         // Decided and sent under the turn lock and the queue's, so neither a
         // prompt nor the session's thread can move between the look and the
         // message.
@@ -1328,6 +1333,12 @@ fn say_later(outbox: &Outbox, session_id: &acp::SessionId, later: &Mutex<Later>)
 
 /// Lines for the person, as one agent message; nothing when there are none.
 fn say_lines(outbox: &Outbox, session_id: &acp::SessionId, lines: &[String]) {
+    // Hosted by Watchman, how the servers and tools came up is the log's (each line is printed to it where it is made),
+    // never reply text (the owner, 2026-11-27: "tool `browser` is configured but not installed" and the MCP lines showed
+    // above the reply to "hi").
+    if crate::hosted::by_watchman() {
+        return;
+    }
     if !lines.is_empty() {
         say(
             outbox,

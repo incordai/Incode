@@ -282,8 +282,12 @@ pub(super) fn apply(
     if switched || wanted.role != held.role || wanted.pinned != held.pinned {
         // A pinned model wins over the role's; a new agent is told it again.
         let model = match &wanted.pinned {
+            // A model the client named outright, as `-m` and `/model` are: any id the service offers (an API route
+            // takes it as written; a CLI checks it against its own list). Through `set_models` a role table's
+            // candidate rule dropped every model of the service but its two defaults (the owner's Mac, 2026-11-27:
+            // an OpenRouter free model picked in a chat was sent as the paid default and refused 402).
             Some(pinned) => {
-                held.session.set_models(std::slice::from_ref(pinned));
+                held.session.choose_model(pinned);
                 held.session.model().map(str::to_string)
             }
             None => held
