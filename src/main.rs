@@ -372,9 +372,26 @@ fn run_subcommand(raw: &[String]) -> Option<anyhow::Result<()>> {
         "plugin" => run_plugin_command,
         "lifecycle" => run_lifecycle_command,
         "remote" => run_remote,
+        "models" => run_models,
         _ => return None,
     };
     Some(run(rest))
+}
+
+/// `incode models <name>`: every model the API route `<name>` (an admin.json
+/// `api_models` entry, its key in the environment) offers, as its service's own
+/// list says, printed as JSON `[{"id", "name", "free"}]`, so a host lists each
+/// of them and the free ones apart (the owner, 2026-11-27). Fails, saying why,
+/// for a name that is not such a route or a list that cannot be read.
+fn run_models(rest: &[String]) -> anyhow::Result<()> {
+    let Some(name) = rest.iter().map(|a| a.trim()).find(|a| !a.is_empty() && !a.starts_with('-')) else {
+        anyhow::bail!("usage: incode models <api route name>");
+    };
+    let settings = incord_code::agent::models::settings_for(name)
+        .ok_or_else(|| anyhow::anyhow!("`{name}` is not an API route whose key is set"))?;
+    let models = incord_code::agent::models::listed_models(&settings).map_err(|why| anyhow::anyhow!(why))?;
+    println!("{}", serde_json::to_string(&models)?);
+    Ok(())
 }
 
 /// `incode review`: a subcommand with its own few flags, read by the module

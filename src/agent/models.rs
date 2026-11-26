@@ -176,6 +176,26 @@ const MAX_MODEL_PAGES: usize = 10;
 /// When the endpoint does not say where the list is, the key may not travel
 /// there, the service does not answer, or its answer is not a model list.
 pub fn list_models(settings: &Settings) -> Result<Vec<String>, String> {
+    Ok(listed_models(settings)?.into_iter().map(|m| m.id).collect())
+}
+
+/// One model a service lists: its id, the name it gives it, and whether it is
+/// free to use (a router marks those with a `:free` id, or prices them at 0).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ListedModel {
+    pub id: String,
+    pub name: String,
+    pub free: bool,
+}
+
+/// The models the route's service offers, with their names and whether each
+/// is free, as its own list says: what `incode models` prints for a host to
+/// offer every one of them (the owner, 2026-11-27).
+///
+/// # Errors
+///
+/// As [`list_models`].
+pub fn listed_models(settings: &Settings) -> Result<Vec<ListedModel>, String> {
     let url = models_url(settings).ok_or_else(|| {
         format!(
             "{} does not end in /messages or /chat/completions, so where its model list is \
@@ -184,18 +204,18 @@ pub fn list_models(settings: &Settings) -> Result<Vec<String>, String> {
         )
     })?;
     super::catalogue::key_may_travel_to(&url)?;
-    let mut ids: Vec<String> = Vec::new();
+    let mut models: Vec<ListedModel> = Vec::new();
     let mut after: Option<String> = None;
     for _ in 0..MAX_MODEL_PAGES {
         let page = fetch_models_page(settings, &url, after.as_deref())?;
-        let (page_ids, next) = parse_model_page(&page)?;
-        ids.extend(page_ids);
+        let (page_models, next) = parse_model_page(&page)?;
+        models.extend(page_models);
         match next {
             Some(last) => after = Some(last),
-            None => return Ok(ids),
+            None => return Ok(models),
         }
     }
-    Ok(ids)
+    Ok(models)
 }
 
 fn fetch_models_page(
@@ -236,20 +256,40 @@ fn fetch_models_page(
     )
 }
 
-/// One page of a model list: its ids, and the id to continue after when the
-/// service says there is more. Both formats list under `data`, each with an
-/// `id`; the messages format adds `has_more` and `last_id`.
-fn parse_model_page(body: &str) -> Result<(Vec<String>, Option<String>), String> {
+/// One page of a model list: its models, and the id to continue after when
+/// the service says there is more. Both formats list under `data`, each with
+/// an `id`, and a name as `display_name` or `name`; the messages format adds
+/// `has_more` and `last_id`; a router adds `pricing`, which says what is free.
+fn parse_model_page(body: &str) -> Result<(Vec<ListedModel>, Option<String>), String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("the model list did not parse: {e}"))?;
     let data = value
         .get("data")
         .and_then(serde_json::Value::as_array)
         .ok_or("the answer is not a model list: it has no data")?;
+    let text = |m: &serde_json::Value, key: &str| {
+        m.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let zero = |price: Option<&serde_json::Value>| {
+        price.is_some_and(|p| {
+            p.as_str().and_then(|s| s.trim().parse::<f64>().ok()).or_else(|| p.as_f64()) == Some(0.0)
+        })
+    };
     let ids = data
         .iter()
-        .filter_map(|m| m.get("id").and_then(serde_json::Value::as_str))
-        .map(str::to_string)
+        .filter_map(|m| {
+            let id = text(m, "id")?;
+            let pricing = m.get("pricing");
+            let free = id.ends_with(":free")
+                || (zero(pricing.and_then(|p| p.get("prompt")))
+                    && zero(pricing.and_then(|p| p.get("completion"))));
+            let name = text(m, "display_name").or_else(|| text(m, "name")).unwrap_or_else(|| id.clone());
+            Some(ListedModel { id, name, free })
+        })
         .collect();
     let more = value.get("has_more").and_then(serde_json::Value::as_bool) == Some(true);
     let next = if more {
@@ -561,6 +601,35 @@ mod tests {
             heads[0]
         );
         assert!(!heads[0].contains("anthropic-version"), "{}", heads[0]);
+    }
+
+    /// **EVERY MODEL WITH ITS NAME, THE FREE ONES MARKED** (the owner,
+    /// 2026-11-27: list them all, the router's free ones apart): a name as
+    /// `display_name` or `name`, else the id; free by a `:free` id or a price
+    /// of 0 for both prompt and completion.
+    #[test]
+    fn a_listed_model_has_its_name_and_says_whether_it_is_free() {
+        let (base, server) = serve(vec![
+            r#"{"data":[
+                {"id":"v/big","name":"Vendor: Big","pricing":{"prompt":"0.000003","completion":"0.000015"}},
+                {"id":"v/small:free","name":"Vendor: Small (free)","pricing":{"prompt":"0","completion":"0"}},
+                {"id":"w/zero","pricing":{"prompt":"0","completion":"0"}},
+                {"id":"m-1","display_name":"Model One"}
+            ]}"#,
+        ]);
+        let listed = listed_models(&route(format!("{base}/api/v1/chat/completions"), WireFormat::Openai))
+            .expect("listed");
+        server.join().expect("server");
+        let seen: Vec<(&str, &str, bool)> = listed.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.free)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("v/big", "Vendor: Big", false),
+                ("v/small:free", "Vendor: Small (free)", true),
+                ("w/zero", "w/zero", true),
+                ("m-1", "Model One", false),
+            ]
+        );
     }
 
     /// **ONE PLACE.** The variables that used to configure a route of their
