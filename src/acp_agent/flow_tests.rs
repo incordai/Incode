@@ -210,6 +210,56 @@ fn a_picked_role_routes_the_next_turns_model() {
     client.close();
 }
 
+/// **A PINNED MODEL RUNS THE NEXT TURN, OVER THE ROLE'S.** The owner's app
+/// lists every agent CLI's own models and pins the one picked; `default`
+/// hands the choice back to the role.
+#[test]
+fn a_pinned_model_runs_the_next_turn_over_the_roles() {
+    let script = Script::new(Behaviour::Named);
+    let mut client = Client::start(
+        script.clone(),
+        PermissionMode::WorkspaceWrite,
+        transport::MAX_LINE_BYTES,
+    );
+    let dir = tempfile::tempdir().expect("ws");
+    let (session, opened) = new_session(&mut client, dir.path(), json!([]));
+    assert_eq!(option(&opened["configOptions"], "model")["currentValue"], "default");
+    let asked = client.request(
+        "session/set_config_option",
+        json!({"sessionId": session, "configId": "model", "value": "pinned-model-7"}),
+    );
+    let (_, set) = client.until_response(asked);
+    assert_eq!(
+        option(&result_of(&set)["configOptions"], "model")["currentValue"],
+        "pinned-model-7"
+    );
+    let (said, _) = prompt_in(&mut client, &session, "look around");
+    assert!(text_of(&said).contains("on pinned-model-7"), "{said:#?}");
+
+    let refused = client.call(
+        "session/set_config_option",
+        json!({"sessionId": session, "configId": "model", "value": "--dangerously-skip-permissions"}),
+    );
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+
+    let asked = client.request(
+        "session/set_config_option",
+        json!({"sessionId": session, "configId": "role", "value": "explore"}),
+    );
+    let _ = client.until_response(asked);
+    let asked = client.request(
+        "session/set_config_option",
+        json!({"sessionId": session, "configId": "model", "value": "default"}),
+    );
+    let _ = client.until_response(asked);
+    let (said, _) = prompt_in(&mut client, &session, "look again");
+    assert!(
+        text_of(&said).contains("on small-model"),
+        "unpinned, the role's model runs again: {said:#?}"
+    );
+    client.close();
+}
+
 /// **THE CLIENT'S STDIO MCP SERVER IS INCODE'S OWN TOOL.** Started with the
 /// session, its tool is called through the Toolbox's gate — shown as
 /// incode's own tool call — and refused once the session is read-only,

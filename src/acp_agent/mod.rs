@@ -1105,6 +1105,7 @@ fn hold<F: SessionFactory>(
         runs,
         lead: choices.agent.clone(),
         role: choices.role.clone(),
+        pinned: None,
         shown: choices.options(),
         replay: None,
         watch,
@@ -1358,6 +1359,8 @@ struct Held {
     lead: String,
     /// The role the session's model was last routed by.
     role: String,
+    /// The model the client pinned over the role's, as last applied.
+    pinned: Option<String>,
     /// The pickers as the client was last told them.
     shown: Vec<acp::SessionConfigOption>,
     /// A loaded session's conversation, for the next turn, when the model's

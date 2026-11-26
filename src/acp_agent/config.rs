@@ -20,6 +20,15 @@ use super::{Held, Shared};
 pub(super) const AGENT: &str = "agent";
 /// The role select's id.
 pub(super) const ROLE: &str = "role";
+/// The model select's id: the exact model the client pins for the agent it
+/// picked, over the role's. Its values are the client's to name (the owner's
+/// app lists each agent CLI's own models); [`DEFAULT_MODEL`] goes back to the
+/// role's routing.
+pub(super) const MODEL: &str = "model";
+/// The model select's value for "no pinned model: the role decides".
+pub(super) const DEFAULT_MODEL: &str = "default";
+/// The longest model id a client may pin.
+const MODEL_ID_MAX: usize = 200;
 
 /// The role a session opens on: the one `prepare_session` routes the
 /// session's model by.
@@ -48,6 +57,25 @@ pub(super) struct Choices {
     pub(super) role: String,
     /// The model the next turn asks for, as the session last reported it.
     pub(super) model: Option<String>,
+    /// The model the client pinned, over the role's; `None` lets the role decide.
+    pub(super) pinned: Option<String>,
+}
+
+/// A model id a client may pin: what an agent CLI takes after `--model`, so
+/// nothing that could read as another flag or argument.
+fn pinnable_model(value: &str) -> Result<String, String> {
+    let id = value.trim();
+    let well_formed = !id.is_empty()
+        && id.len() <= MODEL_ID_MAX
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@' | '[' | ']'));
+    if well_formed {
+        Ok(id.to_string())
+    } else {
+        Err(format!("`{value}` is not a model id this agent can pin"))
+    }
 }
 
 impl Choices {
@@ -85,8 +113,16 @@ impl Choices {
                 self.role = value.to_string();
                 Ok(())
             }
+            MODEL => {
+                self.pinned = if value.trim() == DEFAULT_MODEL {
+                    None
+                } else {
+                    Some(pinnable_model(value)?)
+                };
+                Ok(())
+            }
             other => Err(format!(
-                "`{other}` is not an option this agent offers: {AGENT}, {ROLE}"
+                "`{other}` is not an option this agent offers: {AGENT}, {ROLE}, {MODEL}"
             )),
         }
     }
@@ -118,6 +154,15 @@ impl Choices {
             || "the agent's own default".to_string(),
             |m| format!("`{m}`"),
         );
+        let mut models = vec![acp::SessionConfigSelectOption::new(
+            DEFAULT_MODEL,
+            "The role's model",
+        )
+        .description("No pinned model: the role routes the turn's model")];
+        if let Some(pinned) = &self.pinned {
+            models.push(acp::SessionConfigSelectOption::new(pinned.clone(), pinned.clone()));
+        }
+        let pinned = self.pinned.clone().unwrap_or_else(|| DEFAULT_MODEL.to_string());
         vec![
             acp::SessionConfigOption::select(AGENT, "Agent", self.agent.clone(), agents)
                 .description(
@@ -130,6 +175,13 @@ impl Choices {
                     "Which kind of work the next turn is, which decides its model. The next \
                      turn asks for {model}."
                 ))
+                .category(acp::SessionConfigOptionCategory::Model),
+            acp::SessionConfigOption::select(MODEL, "Model", pinned, models)
+                .description(
+                    "The exact model the picked agent runs, over the role's, from the next turn. \
+                     Any model that agent's own CLI takes may be named; `default` lets the role \
+                     decide.",
+                )
                 .category(acp::SessionConfigOptionCategory::Model),
         ]
     }
@@ -162,6 +214,7 @@ pub(super) fn opening(
         agent: settings.lead.id.clone(),
         role: OPENING_ROLE.to_string(),
         model: model.map(str::to_string),
+        pinned: None,
     }
 }
 
@@ -204,10 +257,26 @@ pub(super) fn apply(
             }
         }
     }
-    if switched || wanted.role != held.role {
-        let model = held.session.use_role(&held.roles, &wanted.role);
-        crate::trace!("acp", "role {} -> {model:?}", wanted.role);
+    if switched || wanted.role != held.role || wanted.pinned != held.pinned {
+        // A pinned model wins over the role's; a new agent is told it again.
+        let model = match &wanted.pinned {
+            Some(pinned) => {
+                held.session.set_models(std::slice::from_ref(pinned));
+                held.session.model().map(str::to_string)
+            }
+            None => held
+                .session
+                .use_role(&held.roles, &wanted.role)
+                .map(str::to_string),
+        };
+        crate::trace!(
+            "acp",
+            "role {} pinned {:?} -> {model:?}",
+            wanted.role,
+            wanted.pinned
+        );
         held.role = wanted.role;
+        held.pinned = wanted.pinned;
     }
     report(held, shared, outbox, session_id);
 }
@@ -285,6 +354,7 @@ mod tests {
             agent: "claude-code".to_string(),
             role: OPENING_ROLE.to_string(),
             model: None,
+            pinned: None,
         }
     }
 
@@ -316,12 +386,34 @@ mod tests {
         assert!(picks.choose(AGENT, "not-installed").is_err());
         assert!(picks.choose(ROLE, "explore").is_ok());
         assert!(picks.choose(ROLE, "wizard").is_err());
-        assert!(picks.choose("model", "x").is_err());
+        assert!(picks.choose("effort", "x").is_err());
         assert_eq!(picks.agent, "antigravity");
         assert_eq!(picks.role, "explore");
         assert_eq!(
             picks.agent_for_backend("agy").map(|p| p.id.as_str()),
             Some("antigravity")
         );
+    }
+
+    /// The owner's app pins each agent CLI's own model: any id that CLI takes,
+    /// never one that reads as a flag; `default` hands the choice back to the role.
+    #[test]
+    fn a_model_is_pinned_over_the_role_and_default_unpins_it() {
+        let mut picks = choices();
+        assert!(picks.choose(MODEL, "claude-opus-5-5").is_ok());
+        assert_eq!(picks.pinned.as_deref(), Some("claude-opus-5-5"));
+        let encoded = serde_json::to_value(picks.options()).expect("encodes");
+        assert_eq!(encoded[2]["id"], "model", "{encoded}");
+        assert_eq!(encoded[2]["currentValue"], "claude-opus-5-5", "{encoded}");
+        assert_eq!(encoded[2]["options"][1]["value"], "claude-opus-5-5", "{encoded}");
+        assert!(picks.choose(MODEL, "anthropic/claude-sonnet-5.5").is_ok());
+        for bad in ["--dangerously-skip-permissions", "a b", "", "x;rm"] {
+            assert!(picks.choose(MODEL, bad).is_err(), "{bad}");
+        }
+        assert_eq!(picks.pinned.as_deref(), Some("anthropic/claude-sonnet-5.5"));
+        assert!(picks.choose(MODEL, DEFAULT_MODEL).is_ok());
+        assert_eq!(picks.pinned, None);
+        let encoded = serde_json::to_value(picks.options()).expect("encodes");
+        assert_eq!(encoded[2]["currentValue"], "default", "{encoded}");
     }
 }
