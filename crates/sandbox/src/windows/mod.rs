@@ -131,6 +131,9 @@ use crate::Status;
 pub(crate) mod acl;
 #[cfg(windows)]
 pub(crate) mod cred;
+// Windows only, like the ACL code beside it (it calls the Win32 security API and `token`): without this gate the
+// Mac build failed (2026-11-26, Watchman's bundled insbx). Used only by `setup.rs`.
+#[cfg(windows)]
 pub(crate) mod deny;
 #[cfg(windows)]
 mod helper;
