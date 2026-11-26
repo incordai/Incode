@@ -121,7 +121,7 @@ impl AgyBackend {
         // (measured); with it, whether a call runs is decided by incode's
         // toolbox — the guards, the engine, the person — for every call.
         cmd.arg("--dangerously-skip-permissions");
-        if let Some(model) = &self.model {
+        if let Some(model) = self.model_arg() {
             cmd.arg("--model").arg(model);
         }
         if let Some(mode) = &self.mode {

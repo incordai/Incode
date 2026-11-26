@@ -23,6 +23,25 @@ fn the_cli_never_joins_the_session_that_launched_incode() {
     }
 }
 
+/// The picker's effort goes to codex as its own config key on both the fresh and the resumed spawn, and on the
+/// bridged one; none set, codex's own setting stands; a value that is not a plain level word is not sent.
+#[test]
+fn the_effort_is_codex_own_reasoning_config_key() {
+    let has = |cmd: &Command, wanted: &str| cmd.get_args().any(|a| a == wanted);
+    let mut backend = CodexBackend::new(PathBuf::from("."));
+    assert!(!backend.command("p").get_args().any(|a| a.to_string_lossy().starts_with("model_reasoning_effort")));
+    backend.set_effort(Some("high"));
+    for resumed in [false, true] {
+        if resumed {
+            backend.thread_id = Some("t-1".to_string());
+        }
+        assert!(has(&backend.command("p"), "model_reasoning_effort=\"high\""), "resumed={resumed}");
+    }
+    assert!(has(&backend.bridged_command("p", Path::new("incode")), "model_reasoning_effort=\"high\""));
+    backend.set_effort(Some("high\" x=\"1"));
+    assert!(!backend.command("p").get_args().any(|a| a.to_string_lossy().starts_with("model_reasoning_effort")));
+}
+
 #[test]
 fn foreign_model_id_is_dropped() {
     let mut backend = CodexBackend::new(PathBuf::from("."));

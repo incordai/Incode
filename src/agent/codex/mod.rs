@@ -129,6 +129,9 @@ pub struct CodexBackend {
     /// Thread ID for this conversation. Resumed with `codex exec resume <thread_id>`.
     thread_id: Option<String>,
     model: Option<String>,
+    /// The reasoning effort (low, medium, high, xhigh), sent as codex's own config key
+    /// `model_reasoning_effort` (`~/.codex/config.toml`); absent, codex's own setting.
+    effort: Option<String>,
     extra_dirs: Vec<PathBuf>,
     /// Sandbox mode, e.g. "read-only" or "workspace-write".
     sandbox: Option<String>,
@@ -200,6 +203,7 @@ impl CodexBackend {
             workspace,
             thread_id: None,
             model: None,
+            effort: None,
             extra_dirs: Vec::new(),
             sandbox: None,
             mcp_overrides: Vec::new(),
@@ -541,6 +545,14 @@ impl AgentBackend for CodexBackend {
 
     fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    fn set_effort(&mut self, effort: Option<&str>) {
+        self.effort = effort.map(str::to_string);
+    }
+
+    fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
     }
 
     fn set_models(&mut self, candidates: &[String]) {

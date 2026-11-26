@@ -52,6 +52,8 @@ pub struct ClaudeCodeBackend {
     /// model, confirmed by both the session's own `init.model` and the usage
     /// recorded on the result. So cheap work can run cheap without an API key.
     model: Option<String>,
+    /// `--effort` (low, medium, high, xhigh, max), absent for the CLI's own default.
+    effort: Option<String>,
     /// Models to try when the first is overloaded, in order.
     ///
     /// The CLI takes these as one comma-separated list, which is exactly the
@@ -135,6 +137,7 @@ impl ClaudeCodeBackend {
             workspace,
             session_id: None,
             model: None,
+            effort: None,
             fallbacks: Vec::new(),
             partial_messages: false,
             system_context: Vec::new(),
@@ -462,6 +465,14 @@ impl AgentBackend for ClaudeCodeBackend {
 
     fn model(&self) -> Option<&str> {
         ClaudeCodeBackend::model(self)
+    }
+
+    fn set_effort(&mut self, effort: Option<&str>) {
+        self.effort = effort.map(str::to_string);
+    }
+
+    fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
     }
 
     fn clear_session(&mut self) {

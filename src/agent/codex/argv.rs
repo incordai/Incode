@@ -18,6 +18,17 @@ use super::CodexBackend;
 /// read `~/.codex/hooks.json`.
 const HOOKS_OFF: [&str; 2] = ["--disable", "hooks"];
 
+/// The `-c` override for the picker's effort: codex's own config key, as `~/.codex/config.toml` names it
+/// (`model_reasoning_effort = "medium"`, codex-cli 0.171.0), quoted as a TOML string. None when no effort is set.
+fn effort_override(effort: Option<&str>) -> Option<String> {
+    let effort = effort?.trim();
+    // Only a plain level word goes into the command line.
+    if effort.is_empty() || !effort.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    Some(format!("model_reasoning_effort=\"{effort}\""))
+}
+
 /// The `-c` overrides that make codex a model and nothing else, on the
 /// bridged route. Each key is from codex's own config types (`ConfigToml`,
 /// `ToolsToml`, `features/src/lib.rs`), present in 0.145.0, 0.153.4 and
@@ -198,6 +209,9 @@ impl CodexBackend {
             if let Some(model) = &self.model {
                 cmd.arg("-m").arg(model);
             }
+            if let Some(effort) = effort_override(self.effort.as_deref()) {
+                cmd.arg("-c").arg(effort);
+            }
             cmd.arg(tid);
             cmd.arg(prompt);
         } else {
@@ -218,6 +232,9 @@ impl CodexBackend {
             }
             if let Some(model) = &self.model {
                 cmd.arg("-m").arg(model);
+            }
+            if let Some(effort) = effort_override(self.effort.as_deref()) {
+                cmd.arg("-c").arg(effort);
             }
             for dir in &self.extra_dirs {
                 cmd.arg("--add-dir").arg(dir);
@@ -269,6 +286,9 @@ impl CodexBackend {
         }
         if let Some(model) = &self.model {
             cmd.arg("-m").arg(model);
+        }
+        if let Some(effort) = effort_override(self.effort.as_deref()) {
+            cmd.arg("-c").arg(effort);
         }
         match &self.thread_id {
             // `exec resume` takes no `-C`: the thread carries its directory.

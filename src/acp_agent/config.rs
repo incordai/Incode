@@ -29,6 +29,13 @@ pub(super) const MODEL: &str = "model";
 pub(super) const DEFAULT_MODEL: &str = "default";
 /// The longest model id a client may pin.
 const MODEL_ID_MAX: usize = 200;
+/// The effort select's id: how hard the model thinks, as each agent's tool takes it (agent/backend.rs `set_effort`).
+pub(super) const EFFORT: &str = "effort";
+/// The effort select's value for "the agent's own default".
+pub(super) const DEFAULT_EFFORT: &str = "default";
+/// The effort levels offered, lowest first: the levels the CLIs name (claude `--effort`, codex
+/// `model_reasoning_effort`, agy's model-id suffixes). A route that cannot take a level runs at its own default.
+pub(super) const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// The role a session opens on: the one `prepare_session` routes the
 /// session's model by.
@@ -62,6 +69,8 @@ pub(super) struct Choices {
     pub(super) model: Option<String>,
     /// The model the client pinned, over the role's; `None` lets the role decide.
     pub(super) pinned: Option<String>,
+    /// The effort the client picked; `None` is the agent's own default.
+    pub(super) effort: Option<String>,
 }
 
 /// A model id a client may pin: what an agent CLI takes after `--model`, so
@@ -124,8 +133,22 @@ impl Choices {
                 };
                 Ok(())
             }
+            EFFORT => {
+                let level = value.trim().to_ascii_lowercase();
+                self.effort = if level == DEFAULT_EFFORT {
+                    None
+                } else if EFFORT_LEVELS.contains(&level.as_str()) {
+                    Some(level)
+                } else {
+                    return Err(format!(
+                        "`{value}` is not an effort: {DEFAULT_EFFORT}, {}",
+                        EFFORT_LEVELS.join(", ")
+                    ));
+                };
+                Ok(())
+            }
             other => Err(format!(
-                "`{other}` is not an option this agent offers: {AGENT}, {ROLE}, {MODEL}"
+                "`{other}` is not an option this agent offers: {AGENT}, {ROLE}, {MODEL}, {EFFORT}"
             )),
         }
     }
@@ -172,6 +195,13 @@ impl Choices {
             models.push(acp::SessionConfigSelectOption::new(pinned.clone(), pinned.clone()));
         }
         let pinned = self.pinned.clone().unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let mut efforts = vec![acp::SessionConfigSelectOption::new(DEFAULT_EFFORT, "Default")
+            .description("The agent's own effort")];
+        efforts.extend(EFFORT_LEVELS.iter().map(|level| {
+            let name = if *level == "xhigh" { "XHigh".to_string() } else { capitalised(level) };
+            acp::SessionConfigSelectOption::new(*level, name)
+        }));
+        let effort = self.effort.clone().unwrap_or_else(|| DEFAULT_EFFORT.to_string());
         vec![
             acp::SessionConfigOption::select(AGENT, "Agent", self.agent.clone(), agents)
                 .description(
@@ -192,6 +222,12 @@ impl Choices {
                      decide.",
                 )
                 .category(acp::SessionConfigOptionCategory::Model),
+            acp::SessionConfigOption::select(EFFORT, "Effort", effort, efforts)
+                .description(
+                    "How hard the model thinks, from the next turn, passed the way the picked agent \
+                     takes it; one it cannot take runs at its own default.",
+                )
+                .category(acp::SessionConfigOptionCategory::ThoughtLevel),
         ]
     }
 }
@@ -237,6 +273,7 @@ pub(super) fn opening(
         role: OPENING_ROLE.to_string(),
         model: model.map(str::to_string),
         pinned: None,
+        effort: None,
     }
 }
 
@@ -303,6 +340,12 @@ pub(super) fn apply(
         );
         held.role = wanted.role;
         held.pinned = wanted.pinned;
+    }
+    // The effort, again on a new agent: its backend starts at its own default.
+    if switched || wanted.effort != held.effort {
+        held.session.set_effort(wanted.effort.as_deref());
+        crate::trace!("acp", "effort {:?}", wanted.effort);
+        held.effort = wanted.effort;
     }
     report(held, shared, outbox, session_id);
 }
@@ -399,6 +442,7 @@ mod tests {
             role: OPENING_ROLE.to_string(),
             model: None,
             pinned: None,
+            effort: None,
         }
     }
 
@@ -428,6 +472,23 @@ mod tests {
         );
     }
 
+    /// The effort picker (the owner, 2026-11-27: Incode's models had no high/low while every CLI's had): a level
+    /// the CLIs name, or `default` for the agent's own; anything else is refused with the levels offered.
+    #[test]
+    fn the_effort_is_a_level_or_the_default() {
+        let mut picks = choices();
+        assert!(picks.choose(EFFORT, "High").is_ok());
+        assert_eq!(picks.effort.as_deref(), Some("high"));
+        let err = picks.choose(EFFORT, "turbo").unwrap_err();
+        assert!(err.contains("low") && err.contains("max"), "{err}");
+        assert_eq!(picks.effort.as_deref(), Some("high"), "a refused value leaves the choice as it was");
+        let option = picks.options().into_iter().find(|o| o.id.to_string() == EFFORT).expect("the effort select");
+        let shown = serde_json::to_value(&option).expect("serializes");
+        assert_eq!(shown["currentValue"], "high");
+        assert!(picks.choose(EFFORT, DEFAULT_EFFORT).is_ok());
+        assert_eq!(picks.effort, None);
+    }
+
     #[test]
     fn only_what_is_offered_can_be_chosen() {
         let mut picks = choices();
@@ -435,7 +496,7 @@ mod tests {
         assert!(picks.choose(AGENT, "not-installed").is_err());
         assert!(picks.choose(ROLE, "explore").is_ok());
         assert!(picks.choose(ROLE, "wizard").is_err());
-        assert!(picks.choose("effort", "x").is_err());
+        assert!(picks.choose("speed", "x").is_err());
         assert_eq!(picks.agent, "antigravity");
         assert_eq!(picks.role, "explore");
         assert_eq!(

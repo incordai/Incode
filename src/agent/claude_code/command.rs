@@ -67,6 +67,10 @@ impl ClaudeCodeBackend {
         if let Some(model) = &self.model {
             cmd.arg("--model").arg(model);
         }
+        // How hard it thinks (the picker's effort); absent, the CLI's own default.
+        if let Some(effort) = &self.effort {
+            cmd.arg("--effort").arg(effort);
+        }
         if self.partial_messages {
             cmd.arg("--include-partial-messages");
             // The model's reasoning as text a person can read, streamed as

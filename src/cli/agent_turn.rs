@@ -500,6 +500,11 @@ impl AgentSession {
         self.backend.choose_model(model);
     }
 
+    /// How hard the next turns think (`low` … `max`), or `None` for the agent's own default.
+    pub fn set_effort(&mut self, effort: Option<&str>) {
+        self.backend.set_effort(effort);
+    }
+
     /// The model the next turn will ask for.
     #[must_use]
     pub fn model(&self) -> Option<&str> {

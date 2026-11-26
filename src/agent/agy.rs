@@ -227,6 +227,9 @@ pub struct AgyBackend {
     /// This CLI's word for a session. Resumed with `--conversation`.
     conversation_id: Option<String>,
     model: Option<String>,
+    /// The picker's effort. agy has no effort flag: it lists each level as its own model id
+    /// (`gemini-3.8-flash-high`), so the level reaches it through `--model` ([`Self::model_arg`]).
+    effort: Option<String>,
     extra_dirs: Vec<PathBuf>,
     /// `accept-edits` or `plan`, this CLI's two execution modes.
     mode: Option<String>,
@@ -269,6 +272,7 @@ impl AgyBackend {
             workspace,
             conversation_id: None,
             model: None,
+            effort: None,
             extra_dirs: Vec::new(),
             // DEFAULTED, unlike the other backend, because this CLI's own
             // default is `request-review` — measured on its `init` line. A
@@ -397,6 +401,22 @@ impl AgyBackend {
         !id.is_empty() && served_models(&self.binary).iter().any(|m| m.eq_ignore_ascii_case(id))
     }
 
+    /// The `--model` value: the model as picked, or with an effort set, the id `agy models` lists for that
+    /// level of it (`<model>-<level>`, a level the model already names replaced). A level agy does not list for
+    /// the model leaves the model as picked, at agy's own default.
+    fn model_arg(&self) -> Option<String> {
+        let model = self.model.as_deref()?.trim();
+        let Some(effort) = self.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) else {
+            return Some(model.to_string());
+        };
+        let base = AGY_EFFORT_LEVELS
+            .iter()
+            .find_map(|level| model.strip_suffix(&format!("-{level}")))
+            .unwrap_or(model);
+        let leveled = format!("{base}-{}", effort.to_ascii_lowercase());
+        Some(if self.serves(&leveled) { leveled } else { model.to_string() })
+    }
+
     /// The prompt actually sent: the harness's context, then the task, budgeted for OS limits.
     ///
     /// Bridged, the context opens with the inputs of incode's tools
@@ -439,7 +459,7 @@ impl AgyBackend {
         // agent's private deadline only truncates work the harness was still
         // willing to pay for.
         cmd.arg("--print-timeout").arg(PRINT_TIMEOUT);
-        if let Some(model) = &self.model {
+        if let Some(model) = self.model_arg() {
             cmd.arg("--model").arg(model);
         }
         if let Some(mode) = &self.mode {
@@ -628,6 +648,14 @@ impl AgentBackend for AgyBackend {
 
     fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    fn set_effort(&mut self, effort: Option<&str>) {
+        self.effort = effort.map(str::to_string);
+    }
+
+    fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
     }
 
     /// Takes the first candidate this agent could actually SERVE.
@@ -1002,6 +1030,10 @@ fn served_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String,
         std::sync::OnceLock::new();
     READ.get_or_init(Default::default)
 }
+
+/// The effort levels agy names as model-id suffixes (`agy --help`: low|medium|high|max; `agy models` also lists
+/// xhigh for some models, e.g. `gemini-4-neon-xhigh`).
+const AGY_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// Tests: what `agy models` lists for `binary`, without running it.
 #[cfg(test)]

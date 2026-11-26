@@ -181,6 +181,14 @@ impl AgentBackend for FoldingCli {
         self.inner.choose_model(model);
     }
 
+    fn set_effort(&mut self, effort: Option<&str>) {
+        self.inner.set_effort(effort);
+    }
+
+    fn effort(&self) -> Option<&str> {
+        self.inner.effort()
+    }
+
     fn set_models(&mut self, candidates: &[String]) {
         self.inner.set_models(candidates);
     }

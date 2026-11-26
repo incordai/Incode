@@ -45,6 +45,17 @@ pub trait AgentBackend {
         self.set_models(&[model.to_string()]);
     }
 
+    /// How hard the model thinks: `low`, `medium`, `high`, `max`, or `None` for the
+    /// tool's own default. Each route passes it the way its tool takes it (a CLI's
+    /// flag, a model-id suffix, an API's request field). The default ignores it: a
+    /// route that cannot set it runs at its own default.
+    fn set_effort(&mut self, _effort: Option<&str>) {}
+
+    /// The effort set with [`Self::set_effort`], when this route honours one.
+    fn effort(&self) -> Option<&str> {
+        None
+    }
+
     // The methods below exist because an interactive session needs them and not
     // every backend can honour them. Each defaults to doing nothing rather than
     // being required, so a backend implements only what it actually supports —
@@ -334,6 +345,14 @@ impl AgentBackend for Box<dyn AgentBackend> {
 
     fn choose_model(&mut self, model: &str) {
         (**self).choose_model(model);
+    }
+
+    fn set_effort(&mut self, effort: Option<&str>) {
+        (**self).set_effort(effort);
+    }
+
+    fn effort(&self) -> Option<&str> {
+        (**self).effort()
     }
 
     fn set_models(&mut self, candidates: &[String]) {

@@ -234,6 +234,23 @@ fn a_fallback_chain_collapses_to_the_first_choice() {
     assert_eq!(backend.model(), Some("gemini-3.8-flash-high"));
 }
 
+/// The picker's effort reaches agy as the model id `agy models` lists for that level (agy has no effort flag);
+/// a level it does not list for the model leaves the model as picked (the owner, 2026-11-27: Incode had no effort).
+#[test]
+fn the_effort_is_the_listed_model_id_for_that_level() {
+    let mut backend = AgyBackend { binary: "agy-test-effort".to_string(), ..AgyBackend::new(PathBuf::from(".")) };
+    seed_served(&backend.binary, &["gemini-3.8-flash-high", "gemini-3.8-flash-low", "gemini-3.1-pro-high"]);
+    backend.choose_model("gemini-3.8-flash-high");
+    assert_eq!(backend.model_arg().as_deref(), Some("gemini-3.8-flash-high"));
+    backend.set_effort(Some("low"));
+    assert_eq!(backend.effort(), Some("low"));
+    assert_eq!(backend.model_arg().as_deref(), Some("gemini-3.8-flash-low"));
+    backend.set_effort(Some("max"));
+    assert_eq!(backend.model_arg().as_deref(), Some("gemini-3.8-flash-high"), "no max listed: the model as picked");
+    backend.set_effort(None);
+    assert_eq!(backend.model_arg().as_deref(), Some("gemini-3.8-flash-high"));
+}
+
 /// **Another vendor's model id is NOT forwarded.**
 ///
 /// The live failure: the role ladder holds `sonnet`/`opus`, this agent

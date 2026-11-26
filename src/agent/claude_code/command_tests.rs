@@ -85,6 +85,21 @@ fn the_cli_is_started_with_its_own_harness_switched_off() {
     }
 }
 
+/// The picker's effort reaches the CLI as `--effort`; none set, the CLI's own default (no flag).
+#[test]
+fn the_effort_goes_to_the_cli_as_its_effort_flag() {
+    let mut backend = ClaudeCodeBackend::new(PathBuf::from("."));
+    let (servers, allowed) = servers_for(std::path::Path::new("incode"));
+    let args = |b: &ClaudeCodeBackend| -> Vec<String> {
+        b.command(Some("hi"), "", &servers, &allowed).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    };
+    assert!(!args(&backend).iter().any(|a| a == "--effort"));
+    backend.set_effort(Some("high"));
+    let with = args(&backend);
+    let at = with.iter().position(|a| a == "--effort").expect("--effort is sent");
+    assert_eq!(with.get(at + 1).map(String::as_str), Some("high"));
+}
+
 /// **A TURN IS ITS OWN SESSION, NEVER THE ONE INCODE WAS LAUNCHED FROM.**
 /// Issue #3: run from inside another session, every turn reported that
 /// session's id as its own.
