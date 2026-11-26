@@ -480,13 +480,18 @@ fn model_entry(
             .iter()
             .any(|p| p.name.trim().eq_ignore_ascii_case(name))
         || name.contains('/');
+    // The model it runs, as resolved (a `newest:<family>` named by the id it stands for); as written when unusable.
+    let mut shown = model.model.trim().to_string();
     let status = if clash {
         Status::Unusable(format!(
             "`{name}` is already an agent's or a provider's id, or holds a `/`; give it another name"
         ))
     } else {
         match super::models::model_settings(model, env) {
-            Ok(settings) => Status::Usable(DetectedAgent::api_route(&settings)),
+            Ok(settings) => {
+                shown.clone_from(&settings.model);
+                Status::Usable(DetectedAgent::api_route(&settings))
+            }
             Err(why) => Status::Unusable(why),
         }
     };
@@ -494,7 +499,7 @@ fn model_entry(
         id,
         name: format!("api model ({})", model.format.as_str()),
         kind: Kind::Api,
-        detail: Some(model.model.trim().to_string()).filter(|m| !m.is_empty()),
+        detail: Some(shown).filter(|m| !m.is_empty()),
         group: model.group_title(),
         status,
     }
