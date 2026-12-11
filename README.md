@@ -45,14 +45,14 @@ print(res.result, res.cost_usd)
 
 ---
 
-## Binary Releases
-Download SHA-256 verified prebuilt binaries for macOS (Apple Silicon / Intel), Linux (`x64` / `arm64`), and Windows (`x64`) from the [Releases](https://github.com/incordai/Incode/releases) tab, or install **Watchman Desktop** (which bundles and manages Incode automatically).
+## Headless CLI & Binary Releases
+Configure `admin.json` and API routes directly on headless servers via `incode config`, download SHA-256 verified prebuilt binaries for macOS (Apple Silicon / Intel), Linux (`x64` / `arm64`), and Windows (`x64`) from the [Releases](https://github.com/incordai/Incode/releases) tab, or install **Watchman v1.0.8** (Desktop or Linux headless CLI, which bundles and manages Incode automatically).
 
 ## Links
-- **Official SDK (TypeScript & Python):** https://github.com/incordai/incord-sdk
+- **Official SDK v0.2.2 (TypeScript & Python):** https://github.com/incordai/incord-sdk
 - **npm:** https://www.npmjs.com/package/@incordai/sdk
 - **PyPI:** https://pypi.org/project/incord-sdk/
 - **Documentation:** https://incord.ai/docs
 - **Benchmarks:** https://incord.ai/benchmarks · https://github.com/incordai/watchman-benchmarks
-- **Watchman Desktop:** https://incord.ai/download
+- **Watchman v1.0.8 (Desktop + Linux Headless CLI):** https://incord.ai/download
 - **Security & Vulnerability Reports:** security@incord.ai
